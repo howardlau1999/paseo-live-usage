@@ -3,18 +3,25 @@ import type { PaseoAgent } from "@getpaseo/client";
 import { createPillIcon, UsageDetails } from "./client/pill.tsx";
 
 const PILL_STYLE_ID = "live-usage-wide-composer-pill";
-// Paseo's ComposerPill hard-codes maxWidth:160 on the button, truncating our
-// multi-metric label even on desktop. On web/Electron widen only our pills;
-// native hosts ignore the style tag.
-const PILL_CSS =
-  '[data-testid^="plugin-composer-pill-live-usage-"] { max-width: min(85vw, 520px) !important; }';
+// Paseo's composer pill button hard-codes maxWidth:160, truncating our
+// multi-metric label even on desktop. Dynamic plugin buttons (addComposerPill)
+// render without a testID, only with aria-label equal to the button title
+// ("实时用量"); also keep the legacy ComposerPill testID selector. Web/Electron
+// only — native hosts ignore the style tag.
+const PILL_CSS = [
+  '[aria-label="实时用量"] { max-width: min(85vw, 520px) !important; }',
+  '[data-testid^="plugin-composer-pill-live-usage-"] { max-width: min(85vw, 520px) !important; }',
+].join("\n");
+
+interface StyleElement {
+  id: string;
+  textContent: string | null;
+  remove(): void;
+}
 
 interface StyleDocument {
-  getElementById(id: string): { remove(): void } | null;
-  createElement(tag: string): {
-    id: string;
-    textContent: string | null;
-  };
+  getElementById(id: string): StyleElement | null;
+  createElement(tag: string): StyleElement;
   head: { appendChild(node: unknown): void } | null;
 }
 
@@ -22,7 +29,10 @@ function installWidePillStyle(): () => void {
   const doc = (globalThis as { document?: StyleDocument }).document;
   if (!doc || !doc.head) return () => undefined;
   const existing = doc.getElementById(PILL_STYLE_ID);
-  if (existing) return () => undefined;
+  if (existing) {
+    existing.textContent = PILL_CSS;
+    return () => undefined;
+  }
   const style = doc.createElement("style");
   style.id = PILL_STYLE_ID;
   style.textContent = PILL_CSS;
