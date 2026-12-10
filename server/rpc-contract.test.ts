@@ -240,7 +240,7 @@ test("codex 工具调用参数生成窗口计入输出解码窗口，TPS 不再�
     assert.equal(parsed.source, "codex-session");
     assert.equal(parsed.turnSpeed?.output, 300);
     assert.equal(parsed.turnSpeed?.thinkMs, null);
-    assert.equal(parsed.turnSpeed?.outMs, 5_000);
+    assert.equal(parsed.turnSpeed?.outMs, null);
     assert.equal(parsed.turnSpeed?.decodeMs, 5_000);
     assert.equal(parsed.turnSpeed?.tokensPerSecond, 60);
   } finally {
