@@ -1,8 +1,6 @@
 /**
- * The pill label: newest measured numbers only, totals stay in the popover.
- *
- * 2026-11-12 实测的回归：一次中断之后 `last` 是一次「空结算」（tokens 全 0、命中率
- * 无法计算），旧版标签因此只剩会话命中率「95%」，速度和首字都消失。
+ * The pill label mirrors the dsh status bar: turns/steps, speed, total tokens,
+ * cache hit rate and context occupancy, with missing fields omitted.
  *
  *   node --test
  */
@@ -30,7 +28,7 @@ function payload(patch: Record<string, unknown>): LiveUsageResult {
   } as unknown as LiveUsageResult;
 }
 
-test("最新采样：t/s + 首字（命中率不上胶囊）", () => {
+test("完整数据：轮/步 + t/s + 总量 + 命中 + 上下文", () => {
   const label = pillLabel(
     payload({
       last: {
@@ -68,15 +66,15 @@ test("最新采样：t/s + 首字（命中率不上胶囊）", () => {
           thinkMs: 600,
         },
       },
+      context: { used: 60_000, window: 200_000, pressure: null },
     }),
   );
-  assert.equal(label, "140 t/s · 首字 14s");
+  assert.equal(label, "1轮1步 · 140 t/s · 150k tok · 命中 99.9% · 30% ctx");
 });
 
-test("中断后的空结算不会再把 t/s 和首字从胶囊上抹掉", () => {
+test("中断后的空结算不会再把 t/s 从胶囊上抹掉，命中率退回会话总量", () => {
   const label = pillLabel(
     payload({
-      // The aborted settlement: no tokens, so no hit rate was measurable.
       last: {
         turn: null,
         step: null,
@@ -121,10 +119,10 @@ test("中断后的空结算不会再把 t/s 和首字从胶囊上抹掉", () => 
       },
     }),
   );
-  assert.equal(label, "140 t/s · 首字 5.0s");
+  assert.equal(label, "2轮4步 · 140 t/s · 22k tok · 命中 95%");
 });
 
-test("没有样本的 provider 退回单次调用墙钟，不加编造的首字与命中率", () => {
+test("没有样本的 provider 退回单次调用墙钟与最近一次的用量", () => {
   const label = pillLabel(
     payload({
       last: {
@@ -142,7 +140,7 @@ test("没有样本的 provider 退回单次调用墙钟，不加编造的首字�
       },
     }),
   );
-  assert.equal(label, "100 t/s");
+  assert.equal(label, "100 t/s · 1.4k tok · 命中 90%");
 });
 
 test("最近一次采样的解码窗口太短时，退到会话解码速度而不是含首字的墙钟", () => {
@@ -185,7 +183,7 @@ test("最近一次采样的解码窗口太短时，退到会话解码速度而�
       },
     }),
   );
-  assert.equal(label, "200 t/s · 首字 7.9s");
+  assert.equal(label, "3轮12步 · 200 t/s · 90k tok · 命中 96%");
 });
 
 test("命中率不把 99.8 抖成 100", () => {
@@ -196,7 +194,7 @@ test("命中率不把 99.8 抖成 100", () => {
   assert.equal(fmtHit(null), null);
 });
 
-test("没有速度也没有命中率时退回上下文占用，不支持时是「–」", () => {
+test("只有上下文占用时也显示，不支持时是「–」", () => {
   assert.equal(
     pillLabel(payload({ context: { used: 120_000, window: 200_000, pressure: null } })),
     "60% ctx",

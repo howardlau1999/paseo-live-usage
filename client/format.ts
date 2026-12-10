@@ -26,9 +26,9 @@ export function fmtTtft(ms: number): string {
 }
 
 /**
- * Label inside the composer pill: newest measured numbers only, one line.
+ * Label inside the composer pill, one line, mirroring the dsh status bar:
  *
- *   `140 t/s · 首字 5.3s`
+ *   `4轮49步 · 124 t/s · 6.3M tok · 命中 98% · 20% ctx`
  *
  * The speed is the newest measured rate, in this order:
  *   - dsh reports the open turn (`turnSpeed`);
@@ -38,14 +38,23 @@ export function fmtTtft(ms: number): string {
  *   - a call whose decode window was too short to measure (`< MIN_SAMPLE_MS`)
  *     falls through to the session-wide decode rate, not to the wall clock;
  *   - providers without any decode split have one wall clock per call (`last`).
- * Cache hit rate is deliberately NOT in the label (用户口径 2026-11-12): it keeps
- * losing the tail to Paseo's truncation in narrow panes, and the popover shows it.
- * Totals live there too, so the pill never grows a second line.
+ * Missing fields are omitted rather than invented; totals fall back to `last`
+ * only when the store keeps no session totals.
  */
 export function pillLabel(data: LiveUsageResult | undefined): string {
   if (!data) return "…";
   if (!data.supported) return "–";
   const parts: string[] = [];
+  const speed = data.speed ?? null;
+  const totals = data.totals ?? null;
+  const last = data.last ?? null;
+
+  const turns = speed !== null && speed.turns > 0 ? speed.turns : totals?.turns;
+  const steps = speed !== null && speed.turns > 0 ? speed.steps : totals?.steps;
+  if (turns !== undefined || steps !== undefined) {
+    parts.push(`${turns ?? 0}轮${steps ?? "?"}步`);
+  }
+
   // Only measured rates ever reach the label.
   const tps =
     data.turnSpeed?.tokensPerSecond ??
@@ -54,10 +63,24 @@ export function pillLabel(data: LiveUsageResult | undefined): string {
     data.last?.tokensPerSecond ??
     null;
   if (tps !== null && tps > 0) parts.push(`${fmtTps(tps)} t/s`);
-  const ttft = data.speed?.latest?.ttftMs ?? null;
-  if (ttft !== null && Number.isFinite(ttft) && ttft > 0) parts.push(`首字 ${fmtTtft(ttft)}`);
-  if (parts.length === 0 && data.context) {
+
+  const source = totals ?? last;
+  const totalTokens = source
+    ? source.input + source.cacheRead + source.cacheWrite + source.output
+    : 0;
+  if (totalTokens > 0) parts.push(`${fmtTokens(totalTokens)} tok`);
+
+  const hit = last?.hitPct ?? totals?.hitPct ?? null;
+  const hitText = fmtHit(hit);
+  if (hitText !== null) parts.push(`命中 ${hitText}%`);
+
+  if (data.context && data.context.window > 0) {
     parts.push(`${Math.round((data.context.used / data.context.window) * 100)}% ctx`);
+  }
+
+  if (parts.length === 0) {
+    const ttft = data.speed?.latest?.ttftMs ?? null;
+    if (ttft !== null && Number.isFinite(ttft) && ttft > 0) parts.push(`首字 ${fmtTtft(ttft)}`);
   }
   return parts.length > 0 ? parts.join(" · ") : "–";
 }

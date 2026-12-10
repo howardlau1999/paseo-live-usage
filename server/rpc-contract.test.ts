@@ -419,7 +419,7 @@ test("antigravity 的 TTFT、思考/输出拆分、工具耗时与命中率过�
     assert.equal(parsed.speed?.tokensPerSecond, 150);
     assert.equal(parsed.speed?.latest?.ttftMs, 3_200);
     assert.equal(parsed.totals?.hitPct, 90);
-    assert.equal(pillLabel(parsed), "150 t/s · 首字 3.2s");
+    assert.equal(pillLabel(parsed), "1轮1步 · 150 t/s · 50k tok · 命中 90% · 5% ctx");
   } finally {
     s.cleanup();
   }
