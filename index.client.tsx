@@ -2,6 +2,36 @@ import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/pl
 import type { PaseoAgent } from "@getpaseo/client";
 import { createPillIcon, UsageDetails } from "./client/pill.tsx";
 
+const PILL_STYLE_ID = "live-usage-wide-composer-pill";
+// Paseo's ComposerPill hard-codes maxWidth:160 on the button, truncating our
+// multi-metric label even on desktop. On web/Electron widen only our pills;
+// native hosts ignore the style tag.
+const PILL_CSS =
+  '[data-testid^="plugin-composer-pill-live-usage-"] { max-width: min(85vw, 520px) !important; }';
+
+interface StyleDocument {
+  getElementById(id: string): { remove(): void } | null;
+  createElement(tag: string): {
+    id: string;
+    textContent: string | null;
+  };
+  head: { appendChild(node: unknown): void } | null;
+}
+
+function installWidePillStyle(): () => void {
+  const doc = (globalThis as { document?: StyleDocument }).document;
+  if (!doc || !doc.head) return () => undefined;
+  const existing = doc.getElementById(PILL_STYLE_ID);
+  if (existing) return () => undefined;
+  const style = doc.createElement("style");
+  style.id = PILL_STYLE_ID;
+  style.textContent = PILL_CSS;
+  doc.head.appendChild(style);
+  return () => {
+    doc.getElementById(PILL_STYLE_ID)?.remove();
+  };
+}
+
 /**
  * One composer pill per open agent. The daemon picks the provider adapter (dsh,
  * opencode, pi, claude, codex, …) and answers `supported: false` only when there
@@ -10,6 +40,7 @@ import { createPillIcon, UsageDetails } from "./client/pill.tsx";
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
   let subscription: { release(): Promise<void> } | null = null;
+  const removeWideStyle = installWidePillStyle();
   const pills = new Map<string, { workspaceId: string; handle: PluginButtonRegistration }>();
 
   const remove = (agentId: string) => {
@@ -70,6 +101,7 @@ export default function contribute(client: PluginClientContext) {
 
   return async () => {
     disposed = true;
+    removeWideStyle();
     for (const agentId of [...pills.keys()]) remove(agentId);
     await subscription?.release().catch(() => undefined);
   };

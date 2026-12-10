@@ -69,7 +69,7 @@ test("完整数据：轮/步 + t/s + 总量 + 命中 + 上下文", () => {
       context: { used: 60_000, window: 200_000, pressure: null },
     }),
   );
-  assert.equal(label, "1轮1步 · 140 t/s · 150k tok · 命中 99.9% · 30% ctx");
+  assert.equal(label, "1 轮 1 步 · 140 t/s · 150k tok · 命中 99.9% · 30% ctx");
 });
 
 test("中断后的空结算不会再把 t/s 从胶囊上抹掉，命中率退回会话总量", () => {
@@ -119,7 +119,7 @@ test("中断后的空结算不会再把 t/s 从胶囊上抹掉，命中率退回
       },
     }),
   );
-  assert.equal(label, "2轮4步 · 140 t/s · 22k tok · 命中 95%");
+  assert.equal(label, "2 轮 4 步 · 140 t/s · 22k tok · 命中 95%");
 });
 
 test("没有样本的 provider 退回单次调用墙钟与最近一次的用量", () => {
@@ -183,7 +183,7 @@ test("最近一次采样的解码窗口太短时，退到会话解码速度而�
       },
     }),
   );
-  assert.equal(label, "3轮12步 · 200 t/s · 90k tok · 命中 96%");
+  assert.equal(label, "3 轮 12 步 · 200 t/s · 90k tok · 命中 96%");
 });
 
 test("命中率不把 99.8 抖成 100", () => {

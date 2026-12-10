@@ -78,7 +78,7 @@ test("真实 opencode SQLite 快照过真实 zod schema，解码速度与推理�
     assert.equal(parsed.speed?.outMs, 1_000);
     assert.equal(parsed.totals?.output, 150);
     assert.equal(parsed.totals?.reasoning, 50);
-    assert.equal(pillLabel(parsed), "1轮1步 · 75.0 t/s · 10k tok · 命中 90%");
+    assert.equal(pillLabel(parsed), "1 轮 1 步 · 75.0 t/s · 10k tok · 命中 90%");
   } finally {
     s.cleanup();
   }
@@ -458,7 +458,7 @@ test("antigravity 的 TTFT、思考/输出拆分、工具耗时与命中率过�
     assert.equal(parsed.speed?.tokensPerSecond, 150);
     assert.equal(parsed.speed?.latest?.ttftMs, 3_200);
     assert.equal(parsed.totals?.hitPct, 90);
-    assert.equal(pillLabel(parsed), "1轮1步 · 150 t/s · 50k tok · 命中 90% · 5% ctx");
+    assert.equal(pillLabel(parsed), "1 轮 1 步 · 150 t/s · 50k tok · 命中 90% · 5% ctx");
   } finally {
     s.cleanup();
   }

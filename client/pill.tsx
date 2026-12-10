@@ -170,7 +170,7 @@ function Details({
   const usage: string[] = [];
   const turns = speed != null && speed.turns > 0 ? speed.turns : data.totals?.turns;
   const steps = speed != null && speed.turns > 0 ? speed.steps : data.totals?.steps;
-  if (turns != null || steps != null) usage.push(`${turns ?? 0}轮${steps ?? "?"}步`);
+  if (turns != null || steps != null) usage.push(`${turns ?? 0} 轮 ${steps ?? "?"} 步`);
   if (hit !== null) usage.push(`命中 ${hit}`);
   if (cost !== null) usage.push(cost);
   if (last) usage.push(`结束 ${fmtClock(last.endedAt)}`);

@@ -28,7 +28,7 @@ export function fmtTtft(ms: number): string {
 /**
  * Label inside the composer pill, one line, mirroring the dsh status bar:
  *
- *   `4轮49步 · 124 t/s · 6.3M tok · 命中 98% · 20% ctx`
+ *   `4 轮 49 步 · 124 t/s · 6.3M tok · 命中 98% · 20% ctx`
  *
  * The speed is the newest measured rate, in this order:
  *   - dsh reports the open turn (`turnSpeed`);
@@ -52,7 +52,7 @@ export function pillLabel(data: LiveUsageResult | undefined): string {
   const turns = speed !== null && speed.turns > 0 ? speed.turns : totals?.turns;
   const steps = speed !== null && speed.turns > 0 ? speed.steps : totals?.steps;
   if (turns !== undefined || steps !== undefined) {
-    parts.push(`${turns ?? 0}轮${steps ?? "?"}步`);
+    parts.push(`${turns ?? 0} 轮 ${steps ?? "?"} 步`);
   }
 
   // Only measured rates ever reach the label.
