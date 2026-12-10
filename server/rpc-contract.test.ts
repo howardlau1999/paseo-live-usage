@@ -209,6 +209,45 @@ test("没有逐 token 计时的 provider：speed/turnSpeed 过 schema 后是 und
   }
 });
 
+test("codex 工具调用参数生成窗口计入输出解码窗口，TPS 不再被抬高", async () => {
+  const s = newCodexSession();
+  try {
+    s.taskStarted("turn-1", T0);
+    s.item("turn-1", "AgentMessage", T0 + 1_000, T0 + 2_000);
+    // Tool-call argument streaming has no item_completed window; newer rollouts
+    // stamp it on the response_item line via create_time → line timestamp.
+    s.push("response_item", T0 + 6_000, {
+      type: "custom_tool_call",
+      call_id: "call-1",
+      name: "exec",
+      input: "x",
+      internal_chat_message_metadata_passthrough: {
+        turn_id: "turn-1",
+        create_time: (T0 + 2_000) / 1_000,
+      },
+    });
+    s.item("turn-1", "CommandExecution", T0 + 6_100, T0 + 6_500);
+    s.tokenCount(T0 + 6_600, { output: 300, reasoning: 0 });
+    s.taskComplete("turn-1", T0 + 7_000, {
+      startedAtSec: T0 / 1_000,
+      completedAtSec: (T0 + 7_000) / 1_000,
+      durationMs: 7_000,
+      ttftMs: 1_000,
+    });
+    s.write();
+
+    const parsed = await roundTrip(s.home, "codex", s.sessionId);
+    assert.equal(parsed.source, "codex-session");
+    assert.equal(parsed.turnSpeed?.output, 300);
+    assert.equal(parsed.turnSpeed?.thinkMs, null);
+    assert.equal(parsed.turnSpeed?.outMs, 5_000);
+    assert.equal(parsed.turnSpeed?.decodeMs, 5_000);
+    assert.equal(parsed.turnSpeed?.tokensPerSecond, 60);
+  } finally {
+    s.cleanup();
+  }
+});
+
 test("真实 droid 快照过真实 zod schema：token 与相位分文件合并", async () => {
   const s = newDroidSession();
   try {

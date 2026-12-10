@@ -956,6 +956,30 @@ function codexTurnFor(state: CodexState, turnId: string | null): CodexTurn | und
   return state.openTurnId !== null ? state.turns.get(state.openTurnId) : undefined;
 }
 
+/**
+ * Newer Codex rollouts stamp every response item with
+ * `internal_chat_message_metadata_passthrough.create_time` (seconds); the
+ * function_call/custom_tool_call line lands when that item finishes. That is
+ * the generation window of the tool-call arguments — output tokens that have
+ * no `item_completed` AgentMessage/Reasoning window. Without it, token_count
+ * includes those tokens while the decode denominator only holds reply/thinking
+ * windows, inflating TPS several-fold (measured 427 vs ~50 t/s).
+ */
+function codexToolCallWindow(
+  line: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): { window: PhaseWindow; turnId: string | null } | null {
+  const at = parseTime(line.timestamp);
+  const meta = (payload.internal_chat_message_metadata_passthrough ??
+    line.internal_chat_message_metadata_passthrough) as Record<string, unknown> | undefined;
+  const rawStart = meta?.create_time;
+  if (at === null || typeof rawStart !== "number" || !Number.isFinite(rawStart)) return null;
+  const start = rawStart > 1e11 ? rawStart : rawStart * 1000;
+  if (!(start > 0) || at <= start) return null;
+  const turnId = typeof meta?.turn_id === "string" ? meta.turn_id : null;
+  return { window: [start, at], turnId };
+}
+
 /** Item windows when the log has them, else the call/output pair windows. */
 function codexTurnToolWindows(turn: CodexTurn): PhaseWindow[] {
   return turn.itemTool.length > 0 ? turn.itemTool : turn.pairTool;
@@ -1263,10 +1287,16 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
     }
 
     // Legacy shells: `function_call` and its newer `custom_tool_call` twin are
-    // the only tool timing an item-less rollout has.
+    // the only tool timing an item-less rollout has. In newer rollouts they
+    // also carry the tool-call argument generation window (create_time → line).
     if (kind === "function_call" || kind === "custom_tool_call") {
       const callId = typeof payload.call_id === "string" ? payload.call_id : "";
       if (callId && at !== null) state.toolStarts.set(callId, at);
+      const generation = codexToolCallWindow(line, payload);
+      if (generation) {
+        const turn = codexTurnFor(state, generation.turnId);
+        if (turn) turn.out.push(generation.window);
+      }
       continue;
     }
     if (kind === "function_call_output" || kind === "custom_tool_call_output") {
