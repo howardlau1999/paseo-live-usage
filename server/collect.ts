@@ -12,7 +12,8 @@
  *   devin     ~/.local/share/devin/cli/sessions.db (message_nodes)
  *   droid     ~/.factory/sessions/<cwd>/<sid>.jsonl + <sid>.settings.json
  *   agy       ~/.gemini/antigravity-cli/conversations/<conv>.db (gen_metadata)
- *   fallback  Paseo `agent.lastUsage` (opencode, copilot, cursor, grok, kimi, …)
+ *   opencode  ~/.local/share/opencode/opencode.db (session_v2/message/part)
+ *   fallback  Paseo `agent.lastUsage` (copilot, cursor, kimi, …)
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -20,6 +21,7 @@ import { join } from "node:path";
 import { readAgyUsage } from "./antigravity-usage.ts";
 import { readDevinUsage } from "./devin-usage.ts";
 import { readDshUsage } from "./dsh-usage.ts";
+import { readOpencodeUsage } from "./opencode-usage.ts";
 import { piPhaseAggregate, type PhaseAggregate } from "./pi-phase.ts";
 import { readAppendedJsonl } from "./incremental-jsonl.ts";
 
@@ -35,6 +37,7 @@ export type UsageSource =
   | "devin-db"
   | "droid-session"
   | "agy-db"
+  | "opencode-db"
   | "paseo-usage";
 
 export interface StepMetrics {
@@ -2154,6 +2157,10 @@ export function collectUsage(agentId: string, input: CollectInput): UsageSnapsho
   }
 
   if (input.sessionId) {
+    if (input.provider === "opencode" || input.provider?.startsWith("opencode-")) {
+      const snapshot = readOpencodeUsage(input.sessionId, home, now);
+      if (snapshot) return withContextFallback(snapshot, input);
+    }
     if (input.provider === "pi") {
       const sessionId = input.sessionId;
       const path = cachedSessionFile(`pi:${sessionId}`, () =>

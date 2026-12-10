@@ -24,6 +24,7 @@ import { newSession, step, T0 } from "./dsh-fixture.ts";
 import { newCodexSession } from "./codex-fixture.ts";
 import { newDroidSession } from "./droid-fixture.ts";
 import { grokLedger, newGrokSession } from "./grok-fixture.ts";
+import { newOpencodeSession } from "./opencode-fixture.ts";
 import { genBlob, newAgySession, step15PayloadBlob, stepMetaBlob } from "./antigravity-usage.test.ts";
 import { pillLabel } from "../client/format.ts";
 
@@ -44,6 +45,44 @@ async function roundTrip(
   assert.equal(parsed.supported, true);
   return parsed as LiveUsageSupported;
 }
+
+test("真实 opencode SQLite 快照过真实 zod schema，解码速度与推理合并正确", async () => {
+  const s = newOpencodeSession();
+  try {
+    s.addUser(1_800_000_000_000);
+    const a1 = s.addAssistant({
+      created: 1_800_000_000_100,
+      firstToken: 1_800_000_000_600,
+      streamed: 1_800_000_002_600,
+      completed: 1_800_000_002_700,
+      tokens: { input: 1_000, output: 100, reasoning: 50, cacheRead: 9_000, cacheWrite: 0 },
+    });
+    s.addPart(a1, { type: "reasoning", created: 1_800_000_000_600, completed: 1_800_000_001_600 });
+    s.setSession({
+      input: 1_000,
+      output: 100,
+      reasoning: 50,
+      cacheRead: 9_000,
+      cacheWrite: 0,
+      timeUpdated: 1_800_000_002_800,
+    });
+
+    const parsed = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(parsed.source, "opencode-db");
+    assert.equal(parsed.speed?.turns, 1);
+    assert.equal(parsed.speed?.steps, 1);
+    assert.equal(parsed.speed?.output, 150);
+    assert.equal(parsed.speed?.decodeMs, 2_000);
+    assert.equal(parsed.speed?.tokensPerSecond, 75);
+    assert.equal(parsed.speed?.thinkMs, 1_000);
+    assert.equal(parsed.speed?.outMs, 1_000);
+    assert.equal(parsed.totals?.output, 150);
+    assert.equal(parsed.totals?.reasoning, 50);
+    assert.equal(pillLabel(parsed), "1轮1步 · 75.0 t/s · 10k tok · 命中 90%");
+  } finally {
+    s.cleanup();
+  }
+});
 
 test("真实 dsh 快照过真实 zod schema，且耗时拆分闭合", async () => {
   const s = newSession();

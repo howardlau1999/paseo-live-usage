@@ -3,9 +3,9 @@ import type { PaseoAgent } from "@getpaseo/client";
 import { createPillIcon, UsageDetails } from "./client/pill.tsx";
 
 /**
- * One composer pill per open agent. The pill is dsh-aware: for other providers
- * the daemon answers `supported: false`, and the pill shows "–" instead of
- * pretending there is data.
+ * One composer pill per open agent. The daemon picks the provider adapter (dsh,
+ * opencode, pi, claude, codex, …) and answers `supported: false` only when there
+ * is no usage source at all; the pill then shows "–".
  */
 export default function contribute(client: PluginClientContext) {
   let disposed = false;

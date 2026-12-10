@@ -139,6 +139,7 @@ const SupportedSchema = z.object({
     "devin-db",
     "droid-session",
     "agy-db",
+    "opencode-db",
     "paseo-usage",
   ]),
   observedAt: z.number(),

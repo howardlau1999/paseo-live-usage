@@ -128,6 +128,7 @@ export const SOURCE_LABELS: Record<string, string> = {
   "devin-db": "Devin CLI 会话",
   "droid-session": "droid 会话文件",
   "agy-db": "Antigravity 会话库",
+  "opencode-db": "OpenCode 会话库",
   "paseo-usage": "Paseo lastUsage",
 };
 
