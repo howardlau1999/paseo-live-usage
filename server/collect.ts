@@ -326,6 +326,114 @@ function newestMtime(path: string): number {
   }
 }
 
+/* ── Paseo provider config (custom Claude/Codex homes) ── */
+
+interface ProviderConfigCache {
+  path: string;
+  mtimeMs: number;
+  providers: Record<string, { env?: Record<string, unknown> }>;
+}
+
+let providerConfigCache: ProviderConfigCache | null = null;
+
+function providerConfigs(home: string): Record<string, { env?: Record<string, unknown> }> {
+  const path = join(home, ".paseo", "config.json");
+  let mtimeMs = 0;
+  try {
+    mtimeMs = statSync(path).mtimeMs;
+  } catch {
+    return {};
+  }
+  if (providerConfigCache?.path === path && providerConfigCache.mtimeMs === mtimeMs) {
+    return providerConfigCache.providers;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+      agents?: { providers?: Record<string, { env?: Record<string, unknown> }> };
+    };
+    const providers = parsed.agents?.providers ?? {};
+    providerConfigCache = { path, mtimeMs, providers };
+    return providers;
+  } catch {
+    return {};
+  }
+}
+
+function expandHomePath(home: string, value: string): string {
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return join(home, value.slice(2));
+  return value;
+}
+
+/** Env var from Paseo's configured provider (`agents.providers.<id>.env`). */
+function providerEnv(home: string, provider: string | null, key: string): string | null {
+  if (!provider) return null;
+  const value = providerConfigs(home)[provider]?.env?.[key];
+  if (typeof value !== "string" || value.trim().length === 0) return null;
+  return expandHomePath(home, value.trim());
+}
+
+function dotHomeRoots(home: string, prefix: string): string[] {
+  const roots: string[] = [];
+  for (const name of listDir(home)) {
+    if (!name.startsWith(prefix)) continue;
+    const path = join(home, name);
+    try {
+      if (!statSync(path).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    roots.push(path);
+  }
+  return roots;
+}
+
+/**
+ * Claude Code reads `CLAUDE_CONFIG_DIR/projects`, defaulting to `~/.claude`.
+ * Custom providers (`extends: "claude"`) can point elsewhere (claude-dsccint →
+ * ~/.claude-dsccint). Prefer the Paseo provider's configured dir, then ~/.claude
+ * and any ~/.claude* custom homes.
+ */
+function claudeProjectRoots(home: string, provider: string | null): string[] {
+  const roots: string[] = [];
+  const configured = providerEnv(home, provider, "CLAUDE_CONFIG_DIR");
+  if (configured) roots.push(join(configured, "projects"));
+  roots.push(join(home, ".claude", "projects"));
+  for (const root of dotHomeRoots(home, ".claude")) roots.push(join(root, "projects"));
+  return [...new Set(roots)];
+}
+
+/**
+ * Codex writes under `$CODEX_HOME/{sessions,archived_sessions}`, defaulting to
+ * ~/.codex. Custom `extends: "codex"` providers (codex-highfive) set CODEX_HOME.
+ */
+function codexHomeRoots(home: string, provider: string | null): string[] {
+  const roots: string[] = [];
+  const configured = providerEnv(home, provider, "CODEX_HOME");
+  if (configured) roots.push(configured);
+  roots.push(join(home, ".codex"));
+  for (const root of dotHomeRoots(home, ".codex")) roots.push(root);
+  return [...new Set(roots)];
+}
+
+/**
+ * Paseo plugin providers can persist their native handle inside
+ * `plugin:{"version":1,"data":{"sessionId":"…"}}`; adapters want the inner id.
+ */
+function unwrapPluginSessionId(sessionId: string | null): string | null {
+  if (!sessionId || !sessionId.startsWith("plugin:")) return sessionId;
+  try {
+    const parsed = JSON.parse(sessionId.slice("plugin:".length)) as {
+      data?: { sessionId?: unknown; conversationId?: unknown };
+    };
+    const inner = parsed.data?.sessionId ?? parsed.data?.conversationId;
+    if (typeof inner === "string" && inner.length > 0) return inner;
+  } catch {
+    // keep the original value
+  }
+  return sessionId;
+}
+
 /* ────────────────────────────── dsh ────────────────────────────── */
 
 function dshSnapshot(sessionId: string, home: string): UsageSnapshot | null {
@@ -2150,60 +2258,59 @@ function withContextFallback(snapshot: UsageSnapshot, input: CollectInput): Usag
 export function collectUsage(agentId: string, input: CollectInput): UsageSnapshot | null {
   const home = input.home ?? homedir();
   const now = Date.now();
+  const sessionId = unwrapPluginSessionId(input.sessionId);
 
-  if (input.provider === "dsh" && input.sessionId) {
-    const snapshot = dshSnapshot(input.sessionId, home);
+  if (input.provider === "dsh" && sessionId) {
+    const snapshot = dshSnapshot(sessionId, home);
     if (snapshot) return withContextFallback(snapshot, input);
   }
 
-  if (input.sessionId) {
+  if (sessionId) {
     if (input.provider === "opencode" || input.provider?.startsWith("opencode-")) {
-      const snapshot = readOpencodeUsage(input.sessionId, home, now);
+      const snapshot = readOpencodeUsage(sessionId, home, now);
       if (snapshot) return withContextFallback(snapshot, input);
     }
     if (input.provider === "pi") {
-      const sessionId = input.sessionId;
       const path = cachedSessionFile(`pi:${sessionId}`, () =>
         findSessionFile([join(home, ".pi", "agent", "sessions")], `_${sessionId}.jsonl`),
       );
-      if (path) return withContextFallback(piSnapshot(path, input.sessionId, home, now), input);
+      if (path) return withContextFallback(piSnapshot(path, sessionId, home, now), input);
     }
-    // Custom providers that `extends: "claude"` (e.g. claude-cpa) still run the
-    // Claude Code binary and write the same ~/.claude/projects transcripts.
+    // Custom providers that `extends: "claude"` (e.g. claude-cpa, claude-dsccint)
+    // still run the Claude Code binary; they may point CLAUDE_CONFIG_DIR at their
+    // own home instead of ~/.claude.
     if (input.provider === "claude" || input.provider?.startsWith("claude-")) {
-      const sessionId = input.sessionId;
-      const path = cachedSessionFile(`claude:${sessionId}`, () =>
-        findSessionFile([join(home, ".claude", "projects")], `${sessionId}.jsonl`),
+      const path = cachedSessionFile(`claude:${input.provider}:${sessionId}`, () =>
+        findSessionFile(claudeProjectRoots(home, input.provider), `${sessionId}.jsonl`),
       );
       if (path) return withContextFallback(claudeSnapshot(path, now), input);
     }
-    if (input.provider === "codex") {
-      const sessionId = input.sessionId;
-      const path = cachedSessionFile(`codex:${sessionId}`, () => findCodexFile(home, sessionId));
+    if (input.provider === "codex" || input.provider?.startsWith("codex-")) {
+      const path = cachedSessionFile(`codex:${input.provider}:${sessionId}`, () =>
+        findCodexFile(home, sessionId, input.provider),
+      );
       if (path) return withContextFallback(codexSnapshot(path, now), input);
     }
     // Grok is a configured ACP provider (`grok agent stdio`); its CLI keeps one
     // directory per session under a per-cwd name.
     if (input.provider === "grok") {
-      const sessionId = input.sessionId;
       const dir = cachedSessionFile(`grok:${sessionId}`, () => findGrokDir(home, sessionId));
       if (dir) return withContextFallback(grokSnapshot(dir, now), input);
     }
     if (input.provider === "devin") {
-      const snapshot = devinSnapshot(input.sessionId, home, now);
+      const snapshot = devinSnapshot(sessionId, home, now);
       if (snapshot) return withContextFallback(snapshot, input);
     }
     // `antigravity` (native `agy acp`) and legacy `antigravity-cli` (`agy-acp`)
     // store per-conversation SQLite DBs under ~/.gemini/antigravity-cli/conversations/
     if (input.provider === "antigravity" || input.provider === "antigravity-cli") {
-      const snapshot = agySnapshot(agentId, input.sessionId, home, now);
+      const snapshot = agySnapshot(agentId, sessionId, home, now);
       if (snapshot) return withContextFallback(snapshot, input);
     }
     // Factory's droid CLI — the builtin provider is `factory-droid` (and the
     // `factory-droid-rewind` variant), custom gateways arrive as `droid-<name>`
     // like droid-magpie — writes ~/.factory/sessions/<encoded-cwd>/<sid>.jsonl.
     if (input.provider !== null && /^(?:factory-)?droid(?:-|$)/.test(input.provider)) {
-      const sessionId = input.sessionId;
       const path = cachedSessionFile(`droid:${sessionId}`, () =>
         findSessionFile([join(home, ".factory", "sessions")], `${sessionId}.jsonl`),
       );
@@ -2215,20 +2322,26 @@ export function collectUsage(agentId: string, input: CollectInput): UsageSnapsho
   return fallback ? withContextFallback(fallback, input) : null;
 }
 
-function findCodexFile(home: string, sessionId: string): string | null {
+function findCodexFile(
+  home: string,
+  sessionId: string,
+  provider: string | null = "codex",
+): string | null {
   // Codex moves a finished thread's rollout to `archived_sessions`, so a session
   // that was live a minute ago can disappear from the first root.
-  for (const dir of ["sessions", "archived_sessions"]) {
-    const root = join(home, ".codex", dir);
-    if (!existsSync(root)) continue;
-    let entries: string[];
-    try {
-      entries = readdirSync(root, { recursive: true }) as string[];
-    } catch {
-      continue;
+  for (const codexHome of codexHomeRoots(home, provider)) {
+    for (const dir of ["sessions", "archived_sessions"]) {
+      const root = join(codexHome, dir);
+      if (!existsSync(root)) continue;
+      let entries: string[];
+      try {
+        entries = readdirSync(root, { recursive: true }) as string[];
+      } catch {
+        continue;
+      }
+      const match = entries.find((entry) => entry.endsWith(".jsonl") && entry.includes(sessionId));
+      if (match) return join(root, match);
     }
-    const match = entries.find((entry) => entry.endsWith(".jsonl") && entry.includes(sessionId));
-    if (match) return join(root, match);
   }
   return null;
 }

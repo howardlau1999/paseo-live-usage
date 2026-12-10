@@ -518,3 +518,48 @@ test("原生 agy acp（provider: antigravity）直接按 <sessionId>.db 命中�
     f.cleanup();
   }
 });
+
+test("Paseo 插件包装的 sessionId（plugin:{…data.sessionId}）会解包后命中 agy 会话库", () => {
+  const f = newAgySession();
+  try {
+    f.addTurn(1, [
+      genBlob({
+        input: 4096,
+        cached: 16384,
+        output: 95,
+        thoughts: 15,
+        ctx: 1000000,
+        slug: "gemini-4-carbon-high",
+      }),
+    ]);
+    const wrapped = `plugin:${JSON.stringify({
+      version: 1,
+      data: { sessionId: f.sessionId },
+    })}`;
+    const s = collectUsage("a-wrapped", {
+      provider: "antigravity",
+      sessionId: wrapped,
+      lastUsage: null,
+      home: f.home,
+    });
+    assert.ok(s);
+    assert.equal(s.source, "agy-db");
+    assert.equal(s.totals?.turns, 1);
+    assert.equal(s.totals?.steps, 1);
+
+    const wrappedConversation = `plugin:${JSON.stringify({
+      version: 1,
+      data: { conversationId: f.conversationId },
+    })}`;
+    const s2 = collectUsage("a-wrapped-conv", {
+      provider: "antigravity",
+      sessionId: wrappedConversation,
+      lastUsage: null,
+      home: f.home,
+    });
+    assert.ok(s2);
+    assert.equal(s2.source, "agy-db");
+  } finally {
+    f.cleanup();
+  }
+});
