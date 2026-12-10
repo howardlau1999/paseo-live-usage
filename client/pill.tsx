@@ -52,9 +52,34 @@ function Row({
   theme: PluginTheme;
 }) {
   return (
-    <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 16 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
-      <Text style={{ color: color ?? theme.colors.foreground, fontSize: 12, textAlign: "right" }}>
+    <View
+      style={{
+        flexDirection: "row",
+        justifyContent: "space-between",
+        alignItems: "flex-start",
+        gap: 24,
+        paddingVertical: 2,
+      }}
+    >
+      <Text
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          lineHeight: 18,
+          flexShrink: 0,
+        }}
+      >
+        {label}
+      </Text>
+      <Text
+        style={{
+          color: color ?? theme.colors.foreground,
+          fontSize: 12,
+          lineHeight: 18,
+          textAlign: "right",
+          flexShrink: 1,
+        }}
+      >
         {value}
       </Text>
     </View>
@@ -179,8 +204,24 @@ function Details({
   }
 
   return (
-    <View style={{ gap: 7, minWidth: 360, maxWidth: 560 }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>
+    <View
+      style={{
+        gap: 10,
+        minWidth: 360,
+        maxWidth: 560,
+        paddingHorizontal: 16,
+        paddingVertical: 14,
+      }}
+    >
+      <Text
+        style={{
+          color: theme.colors.foreground,
+          fontSize: 16,
+          fontWeight: "600",
+          lineHeight: 22,
+          marginBottom: 2,
+        }}
+      >
         {data.provider} 实时用量
       </Text>
       {rows.map((row) => (
@@ -196,13 +237,23 @@ export function UsageDetails(props: PluginButtonContentProps) {
   const clock = useTurnClock(agentId);
   if (agentId.length === 0) return null;
   if (!data) {
-    return <Text style={{ color: props.theme.colors.foregroundMuted }}>读取中…</Text>;
+    return (
+      <View style={{ paddingHorizontal: 16, paddingVertical: 14 }}>
+        <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          读取中…
+        </Text>
+      </View>
+    );
   }
   if (!data.supported) {
     return (
-      <View style={{ gap: 6 }}>
-        <Text style={{ color: props.theme.colors.foreground }}>实时用量</Text>
-        <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12 }}>{data.reason}</Text>
+      <View style={{ gap: 8, paddingHorizontal: 16, paddingVertical: 14 }}>
+        <Text style={{ color: props.theme.colors.foreground, fontSize: 16, lineHeight: 22 }}>
+          实时用量
+        </Text>
+        <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          {data.reason}
+        </Text>
       </View>
     );
   }
