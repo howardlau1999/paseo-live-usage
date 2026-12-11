@@ -3,6 +3,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { liveUsageGet } from "./shared/rpc.ts";
 import { collectUsage, type LastUsageLike } from "./server/collect.ts";
 import { toUsagePayload } from "./server/payload.ts";
+import { pickAgentSessionId } from "./server/session-id.ts";
 
 interface ResolvedTarget {
   provider: string | null;
@@ -34,7 +35,14 @@ async function resolveTarget(
   const agent = handle.current();
   return {
     provider: agent?.provider ?? handle.runtimeInfo?.provider ?? known.provider ?? null,
-    sessionId: handle.runtimeInfo?.sessionId ?? known.sessionId ?? null,
+    // Paseo 0.20.x can report runtimeInfo.sessionId as null while the real id
+    // is already on the persistence handle; without this fallback the collector
+    // misses the provider session file and falls back to Paseo's zero usage.
+    sessionId: pickAgentSessionId(
+      handle.runtimeInfo ?? agent?.runtimeInfo ?? null,
+      agent?.persistence ?? null,
+      known.sessionId,
+    ),
     lastUsage: (handle.lastUsage ?? agent?.lastUsage ?? null) as LastUsageLike | null,
     running: agent?.status === "running" || agent?.activeTurn != null,
   };
