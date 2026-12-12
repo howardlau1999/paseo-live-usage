@@ -90,7 +90,106 @@ test("单轮：思考/输出/工具都进各自的窗口，等待首字是残差
   }
 });
 
-test("有 item 工具窗口时忽略 call/output 配对窗口（不重复计一次执行）", () => {
+test("后台命令在工具返回后继续运行，不能吞掉后续调用的等待和生成时间", () => {
+  const s = newCodexSession();
+  try {
+    const turn = "turn-background";
+    s.taskStarted(turn, T0);
+    s.item(turn, "Reasoning", T0 + 1_000, T0 + 2_000);
+    // The server's create_time overlaps the last 150ms of local reasoning.
+    s.push("response_item", T0 + 3_000, {
+      type: "custom_tool_call",
+      name: "exec",
+      call_id: "call-1",
+      internal_chat_message_metadata_passthrough: { turn_id: turn, create_time: (T0 + 1_850) / 1_000 },
+    });
+    s.item(turn, "CommandExecution", T0 + 3_100, T0 + 3_400);
+    const pending = snapshot(s);
+    assert.equal(pending.timing?.toolMs, 400);
+    assert.equal(pending.turnSpeed?.ttftMs, 1_000);
+    s.push("response_item", T0 + 3_500, { type: "custom_tool_call_output", call_id: "call-1" });
+    s.tokenCount(T0 + 3_500, { output: 100, reasoning: 40 });
+    s.item(turn, "AgentMessage", T0 + 5_500, T0 + 10_000);
+    s.tokenCount(T0 + 10_000, { output: 325, reasoning: 40 });
+
+    const live = snapshot(s);
+    assert.equal(live.speed?.ttftMs, 3_000);
+    // CommandExecution is appended much later, with the full lifetime of
+    // a process that kept running after exec yielded to the model.
+    s.item(turn, "CommandExecution", T0 + 3_100, T0 + 10_000, { source: "unified_exec_startup" });
+    s.taskComplete(turn, T0 + 10_000, {
+      startedAtSec: T0 / 1_000,
+      completedAtSec: (T0 + 10_000) / 1_000,
+      durationMs: 10_000,
+      ttftMs: 1_000,
+    });
+    const usage = snapshot(s);
+    assert.deepEqual(usage.speed, live.speed);
+    assert.equal(usage.speed?.toolMs, 500);
+    assert.equal(usage.timing?.toolMs, 500);
+    assert.equal(usage.speed?.thinkMs, 1_000);
+    assert.equal(usage.speed?.outMs, 5_500);
+    assert.equal(usage.speed?.tokensPerSecond, 50);
+    assert.equal(usage.speed?.samples, 2);
+    assert.equal(usage.speed?.ttftAvgMs, 1_500);
+    assert.equal(usage.turnSpeed?.ttftMs, 3_000);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("没有工具配对时，工具与生成的交集只算生成，轮外的时间不计入", () => {
+  const s = newCodexSession();
+  try {
+    const turn = "turn-overlap";
+    s.taskStarted(turn, T0);
+    s.item(turn, "Reasoning", T0 + 1_000, T0 + 3_000);
+    s.item(turn, "CommandExecution", T0 + 2_000, T0 + 5_000);
+    s.item(turn, "CommandExecution", T0 + 4_000, T0 + 9_000);
+    s.item(turn, "AgentMessage", T0 + 5_000, T0 + 8_000);
+    s.tokenCount(T0 + 8_000, { output: 200, reasoning: 80 });
+    s.taskComplete(turn, T0 + 9_000, {
+      startedAtSec: T0 / 1_000,
+      completedAtSec: (T0 + 8_000) / 1_000,
+      durationMs: 8_000,
+    });
+    const usage = snapshot(s);
+    assert.equal(usage.speed?.decodeMs, 5_000);
+    assert.equal(usage.speed?.toolMs, 2_000);
+    assert.equal(usage.timing?.toolMs, 2_000);
+    assert.equal(usage.speed?.ttftMs, 1_000);
+    assert.equal(usage.speed!.modelMs + usage.speed!.toolMs, usage.timing?.totalMs);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("新日志按不同的模型响应计首字样本，工具以外的调用也能分开", () => {
+  const s = newCodexSession();
+  try {
+    const turn = "turn-responses";
+    s.taskStarted(turn, T0);
+    const record = (at: number, id: string, output: number) =>
+      s.push("token_usage_record", at, {
+        turn_id: turn, response_id: id, usage: { output_tokens: output },
+      });
+    s.item(turn, "AgentMessage", T0 + 1_000, T0 + 2_000);
+    record(T0 + 2_000, "response-1", 50);
+    s.tokenCount(T0 + 2_000, { output: 50 });
+    record(T0 + 2_000, "response-1", 50);
+    record(T0 + 2_500, "empty", 0);
+    s.item(turn, "AgentMessage", T0 + 4_000, T0 + 5_000);
+    record(T0 + 5_000, "response-2", 50);
+    s.tokenCount(T0 + 5_000, { output: 100 });
+    const usage = snapshot(s);
+    assert.equal(usage.speed?.samples, 2);
+    assert.equal(usage.speed?.ttftAvgMs, 1_500);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("旧日志有 item 工具窗口时忽略 call/output 配对窗口（不重复计一次执行）", () => {
   const s = newCodexSession();
   try {
     const turn = "turn-b";

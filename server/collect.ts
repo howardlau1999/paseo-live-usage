@@ -136,6 +136,8 @@ export interface SpeedMetrics extends DecodeSpeedMetrics {
   modelMs: number;
   /** Tool wall clock, parallel batches counted once. */
   toolMs: number;
+  /** Codex's separate context compaction window, outside request timings. */
+  compactionMs?: number;
   /** ttftMs ÷ samples — dsh's "首 token 平均 (TTFT)". */
   ttftAvgMs: number | null;
   /**
@@ -893,9 +895,14 @@ interface CodexTurn {
   reasoning: number;
   think: PhaseWindow[];
   out: PhaseWindow[];
+  /** Distinct model responses with output, on rollouts with token_usage_record. */
+  responses: Set<string>;
+  hasTimedToolCalls: boolean;
+  toolStarts: Map<string, number>;
+  compaction: PhaseWindow[];
   /** Tool windows from `item_completed` (real exec start/end). */
   itemTool: PhaseWindow[];
-  /** Tool windows from call/output pairs, for logs without item timings. */
+  /** Time between yielding a tool call and receiving its result. */
   pairTool: PhaseWindow[];
 }
 
@@ -913,8 +920,6 @@ interface CodexState {
   openTurnId: string | null;
   /** Newest event timestamp; an open turn's span ends here. */
   lastEventAt: number;
-  /** call_id -> start, for `custom_tool_call` / `function_call` pairs. */
-  toolStarts: Map<string, number>;
   changeAt: number;
 }
 
@@ -980,22 +985,28 @@ function codexToolCallWindow(
   return { window: [start, at], turnId };
 }
 
-/** Item windows when the log has them, else the call/output pair windows. */
-function codexTurnToolWindows(turn: CodexTurn): PhaseWindow[] {
+/**
+ * For streamed tool calls the end of argument generation starts the model's
+ * wait, and the matching result ends it. A nested CommandExecution can keep
+ * running in the background across many more model calls. Legacy calls lack
+ * that stream boundary, so keep preferring their measured item timings.
+ */
+function codexTurnToolWindows(turn: CodexTurn, end: number): PhaseWindow[] {
+  if (turn.hasTimedToolCalls) {
+    if (turn.completedAt === null && turn.toolStarts.size > 0) {
+      const pending = Array.from(turn.toolStarts.values(), (start): PhaseWindow => [start, end]);
+      return [...turn.pairTool, ...pending];
+    }
+    if (turn.pairTool.length > 0) return turn.pairTool;
+  }
   return turn.itemTool.length > 0 ? turn.itemTool : turn.pairTool;
 }
 
-/**
- * Model calls inside one turn, for the panel's "首字均". A call is one run of
- * generation windows; a tool window ends the run, so the next reasoning or
- * reply window opens the following call. Counting turns instead would make a
- * 195-call turn look like a single 37-minute first-token wait.
- */
-function codexTurnCalls(turn: CodexTurn): number {
+/** Older logs lack response IDs, so count generation runs separated by tools. */
+function codexGenerationRuns(generation: PhaseWindow[], tools: PhaseWindow[]): number {
   const windows = [
-    ...turn.think.map(([start, end]) => ({ start, end, tool: false })),
-    ...turn.out.map(([start, end]) => ({ start, end, tool: false })),
-    ...codexTurnToolWindows(turn).map(([start, end]) => ({ start, end, tool: true })),
+    ...generation.map(([start]) => ({ start, tool: false })),
+    ...tools.map(([start]) => ({ start, tool: true })),
   ].sort((a, b) => a.start - b.start);
   let calls = 0;
   let open = false;
@@ -1013,77 +1024,76 @@ function codexTurnCalls(turn: CodexTurn): number {
 }
 
 /**
- * True when a turn's measured windows cannot cover the tokens it produced.
- *
- * Two mirror cases, both real in this machine's rollouts:
- *   - `reasoning`: Codex recorded reasoning tokens but wrote a zero-length
- *     `Reasoning` window, so the thinking is real and untimed.
- *   - `output`: output tokens beyond the reasoning ones (tool-call arguments, or
- *     a reply written with a zero-length `AgentMessage` window) that no output
- *     window covers.
- *
- * Either way the split and the rate are unknown: dividing those tokens by the
- * windows that do exist would invent both. Almost all of these turns are failed
- * turns (overloaded / interrupted / unauthorized).
+ * Attribute each millisecond once, in order of precedence: thinking, other
+ * generation, blocking tools, context compaction. Server-side argument
+ * timestamps can overlap local reasoning, and tools can run in parallel.
+ * The uncovered time estimates the combined waits across requests. Codex's
+ * task_complete.time_to_first_token_ms only measures the first one.
  */
-function codexUntimedGeneration(turn: CodexTurn): { reasoning: boolean; output: boolean } {
+function codexTurnPhases(turn: CodexTurn, openEnd: number) {
+  const end = turn.completedAt ?? openEnd;
+  const span = Math.max(0, end - turn.startedAt);
+  const withinTurn = ([start, stop]: PhaseWindow): PhaseWindow =>
+    [Math.max(turn.startedAt, start), Math.min(end, stop)];
+  const positive = ([start, stop]: PhaseWindow) => stop > start;
+  const think = turn.think.map(withinTurn).filter(positive);
+  const generation = [...think, ...turn.out.map(withinTurn).filter(positive)];
+  const tool = codexTurnToolWindows(turn, end).map(withinTurn).filter(positive);
+  const compaction = turn.compaction.map(withinTurn).filter(positive);
+  const thinkMs = unionMs(think);
+  const decodeMs = unionMs(generation);
+  const busy = [...generation, ...tool];
+  const busyMs = unionMs(busy);
+  const coveredMs = compaction.length ? unionMs([...busy, ...compaction]) : busyMs;
   return {
-    reasoning: turn.reasoning > 0 && unionMs(turn.think) < MIN_SAMPLE_MS,
-    output: turn.out.length === 0 && turn.output - turn.reasoning > 0,
+    span,
+    thinkMs,
+    decodeMs,
+    toolMs: busyMs - decodeMs,
+    compactionMs: coveredMs - busyMs,
+    ttftMs: span - coveredMs,
+    // A response can start without an intervening tool.
+    samples: turn.responses.size || codexGenerationRuns(generation, tool),
+    // Codex sometimes reports tokens for a missing or zero-length window.
+    // A rate requires timing for both the reasoning and the remaining output.
+    timed: (turn.reasoning === 0 || thinkMs >= MIN_SAMPLE_MS) &&
+      (turn.output <= turn.reasoning || decodeMs > thinkMs),
   };
 }
 
-/**
- * One turn's decode accounting, on the same definition dsh uses: the wait for
- * the first streamed token, then the generation window split into thinking and
- * the reply, with tool execution outside both.
- *
- * Codex's turn span is the whole agent loop — several model calls plus the tool
- * runs between them. The reasoning and reply windows are measured; so is tool
- * execution; everything left over is model request latency before a call's
- * first streamed item, i.e. the per-call TTFT. Putting that remainder in
- * `ttftMs` keeps `span = 等待首字 + 思考 + 输出 + 工具` exact instead of inventing
- * a decode window the log never measured.
- *
- * A turn whose items were never recorded (a forked session replaying its
- * ancestor's turn) has no window at all: it returns null so it cannot claim a
- * span it cannot prove. A turn whose windows exist but do not cover its tokens
- * (`codexUntimedGeneration`) still returns a bucket — its spans are real, it is
- * the split and the rate that go to null.
- */
-function codexTurnSpeed(turn: CodexTurn, openEnd: number): TurnSpeedMetrics | null {
-  const tool = codexTurnToolWindows(turn);
-  if (turn.think.length === 0 && turn.out.length === 0 && tool.length === 0) return null;
-  const end = turn.completedAt ?? openEnd;
-  const span = Math.max(0, end - turn.startedAt);
-  const thinkMs = unionMs(turn.think);
-  const outWindowMs = unionMs(turn.out);
-  const toolMs = unionMs(tool);
-  const decodeMs = thinkMs + outWindowMs;
-  const ttftMs = Math.max(0, span - decodeMs - toolMs);
-  const untimed = codexUntimedGeneration(turn);
+function codexTurnSpeed(
+  turn: CodexTurn,
+  { thinkMs, decodeMs, ttftMs, samples, timed }: ReturnType<typeof codexTurnPhases>,
+): TurnSpeedMetrics {
   const hasThinking = thinkMs >= MIN_SAMPLE_MS;
   return {
     turn: null,
     output: turn.output,
     ttftMs,
     decodeMs,
-    samples: codexTurnCalls(turn),
+    samples,
     tokensPerSecond:
-      !untimed.reasoning && !untimed.output && turn.output > 0 && decodeMs >= MIN_SAMPLE_MS
+      timed && turn.output > 0 && decodeMs >= MIN_SAMPLE_MS
         ? turn.output / (decodeMs / 1000)
         : null,
     // Absent/untimed thinking or output means unknown, not zero — the client
     // then shows the measured 生成 window whole, exactly as it does for devin.
-    thinkMs: hasThinking && !untimed.output ? thinkMs : null,
-    outMs: hasThinking && !untimed.output ? outWindowMs : null,
+    thinkMs: hasThinking && timed ? thinkMs : null,
+    outMs: hasThinking && timed ? decodeMs - thinkMs : null,
     modelMs: ttftMs + decodeMs,
   };
 }
 
-function codexSpeeds(state: CodexState): { speed: SpeedMetrics | null; turnSpeed: TurnSpeedMetrics | null } {
-  const buckets: Array<{ speed: TurnSpeedMetrics; toolMs: number }> = [];
+function codexSpeeds(state: CodexState): {
+  timing: TimingMetrics;
+  speed: SpeedMetrics | null;
+  turnSpeed: TurnSpeedMetrics | null;
+} {
+  const buckets: Array<{ speed: TurnSpeedMetrics; toolMs: number; compactionMs: number }> = [];
   let turnSpeed: TurnSpeedMetrics | null = null;
+  // The fallback includes even failed/replayed turns, using the same tool
+  // accounting as the speed row so the two totals cannot disagree on overlap.
+  const timing = emptyTiming();
   for (const id of state.order) {
     const turn = state.turns.get(id);
     if (!turn) continue;
@@ -1094,31 +1104,28 @@ function codexSpeeds(state: CodexState): { speed: SpeedMetrics | null; turnSpeed
       turn.output = Math.max(0, state.cumulativeOutput - turn.outputAtStart);
       turn.reasoning = Math.max(0, state.cumulativeReasoning - turn.reasoningAtStart);
     }
-    const bucket = codexTurnSpeed(turn, state.lastEventAt);
-    if (!bucket) continue;
+    const phases = codexTurnPhases(turn, state.lastEventAt);
+    timing.totalMs += phases.span;
+    timing.toolMs += phases.toolMs;
+    timing.otherMs += phases.compactionMs;
+    timing.requestMs += phases.ttftMs + phases.decodeMs;
+    if (phases.decodeMs === 0 && phases.toolMs === 0) continue;
     // The newest measured turn supplies 本轮 even when its own split is unknown
     // (still running, or the model failed).
-    turnSpeed = bucket;
-    // A turn whose windows do not cover the tokens it produced cannot join the
-    // rate: its output would be divided by a window that never held it. Those
-    // are almost all failed turns (overloaded / interrupted / unauthorized —
-    // 23 of the 26 untimed-output turns in the newest 60 rollouts). The rule is
-    // the same one grok uses for turns its ledger never recorded: keep them out
-    // of `speed` entirely (numerator and denominator together) and leave their
-    // spans to the fallback row, so one failed turn cannot blank a long
-    // session's rate forever.
-    const untimed = codexUntimedGeneration(turn);
-    if (untimed.reasoning || untimed.output) continue;
-    buckets.push({ speed: bucket, toolMs: unionMs(codexTurnToolWindows(turn)) });
+    turnSpeed = codexTurnSpeed(turn, phases);
+    // Exclude incomplete turns from both sides of the session rate.
+    if (phases.timed && phases.decodeMs > 0) {
+      buckets.push({ speed: turnSpeed, toolMs: phases.toolMs, compactionMs: phases.compactionMs });
+    }
   }
-  if (turnSpeed === null) return { speed: null, turnSpeed: null };
-  if (buckets.length === 0) return { speed: null, turnSpeed };
+  if (buckets.length === 0) return { timing, speed: null, turnSpeed };
 
   let output = 0;
   let ttftMs = 0;
   let decodeMs = 0;
   let thinkMs = 0;
   let toolMs = 0;
+  let compactionMs = 0;
   let samples = 0;
   let thinkSamples = 0;
   for (const bucket of buckets) {
@@ -1126,6 +1133,7 @@ function codexSpeeds(state: CodexState): { speed: SpeedMetrics | null; turnSpeed
     ttftMs += bucket.speed.ttftMs;
     decodeMs += bucket.speed.decodeMs;
     toolMs += bucket.toolMs;
+    compactionMs += bucket.compactionMs;
     samples += bucket.speed.samples;
     if (bucket.speed.thinkMs !== null) {
       thinkMs += bucket.speed.thinkMs;
@@ -1133,6 +1141,7 @@ function codexSpeeds(state: CodexState): { speed: SpeedMetrics | null; turnSpeed
     }
   }
   return {
+    timing,
     turnSpeed,
     speed: {
       output,
@@ -1147,6 +1156,7 @@ function codexSpeeds(state: CodexState): { speed: SpeedMetrics | null; turnSpeed
       steps: state.calls,
       modelMs: ttftMs + decodeMs,
       toolMs,
+      ...(compactionMs > 0 ? { compactionMs } : {}),
       ttftAvgMs: samples > 0 ? ttftMs / samples : null,
     },
   };
@@ -1192,7 +1202,10 @@ function codexCloseTurn(state: CodexState, key: string | null, payload: Record<s
   const end = completedAt !== null ? completedAt * 1000 : at;
   const turn = key !== null ? state.turns.get(key) : undefined;
   if (turn) {
-    turn.completedAt = end;
+    // The epoch fields are whole seconds. Clipping to completed_at alone
+    // can drop up to a second of generation at the end of every turn.
+    const duration = optionalNumber(payload.duration_ms);
+    turn.completedAt = duration !== null ? turn.startedAt + duration : end;
     // `total_token_usage` is cumulative and its final record lands before
     // `task_complete`, so these deltas are the turn's own usage exactly.
     turn.output = Math.max(0, state.cumulativeOutput - turn.outputAtStart);
@@ -1215,7 +1228,6 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
       turns: new Map(),
       openTurnId: null,
       lastEventAt: 0,
-      toolStarts: new Map(),
       changeAt: now,
     };
     codexStates.set(path, state);
@@ -1234,16 +1246,16 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
     if (kind === "task_started") {
       const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
       const key = turnId ?? `turn-${state.order.length + 1}`;
-      // `completed_at - started_at` equals `duration_ms` exactly, while the
-      // event timestamp is written when the record lands — about a second late
-      // normally, and at fork time (copying an ancestor's whole turn) much
-      // later than the turn itself. So the reported start wins, and the event
-      // timestamp is only the fallback for records that omit it.
+      // Recover millisecond precision only within the reported second.
+      // A fork may replay an ancestor's record with a much later timestamp.
       const startedAt = optionalNumber(payload.started_at);
+      const start = startedAt !== null && (at === null || Math.floor(at / 1000) !== startedAt)
+        ? startedAt * 1000
+        : at ?? state.lastEventAt;
       if (!state.turns.has(key)) {
         state.turns.set(key, {
           turnId,
-          startedAt: startedAt !== null ? startedAt * 1000 : at ?? state.lastEventAt,
+          startedAt: start,
           completedAt: null,
           outputAtStart: state.cumulativeOutput,
           reasoningAtStart: state.cumulativeReasoning,
@@ -1251,6 +1263,10 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
           reasoning: 0,
           think: [],
           out: [],
+          responses: new Set(),
+          hasTimedToolCalls: false,
+          toolStarts: new Map(),
+          compaction: [],
           itemTool: [],
           pairTool: [],
         });
@@ -1280,6 +1296,7 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
         if (turn) {
           if (type === CODEX_THINK_ITEM) turn.think.push(window);
           else if (type === CODEX_OUTPUT_ITEM) turn.out.push(window);
+          else if (type === "ContextCompaction") turn.compaction.push(window);
           else if (CODEX_TOOL_ITEMS.has(type)) turn.itemTool.push(window);
         }
       }
@@ -1291,21 +1308,38 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
     // also carry the tool-call argument generation window (create_time → line).
     if (kind === "function_call" || kind === "custom_tool_call") {
       const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-      if (callId && at !== null) state.toolStarts.set(callId, at);
       const generation = codexToolCallWindow(line, payload);
-      if (generation) {
-        const turn = codexTurnFor(state, generation.turnId);
-        if (turn) turn.out.push(generation.window);
+      const turn = codexTurnFor(state, generation?.turnId ?? null);
+      if (callId && at !== null) turn?.toolStarts.set(callId, at);
+      if (generation && turn) {
+        turn.hasTimedToolCalls = true;
+        turn.out.push(generation.window);
       }
       continue;
     }
     if (kind === "function_call_output" || kind === "custom_tool_call_output") {
       const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-      const startedAt = state.toolStarts.get(callId);
-      state.toolStarts.delete(callId);
+      const turn = codexTurnFor(state, null);
+      if (!turn) continue;
+      const startedAt = turn.toolStarts.get(callId);
+      turn.toolStarts.delete(callId);
       if (startedAt !== undefined && at !== null && at > startedAt) {
-        const turn = state.openTurnId !== null ? state.turns.get(state.openTurnId) : undefined;
-        if (turn) turn.pairTool.push([startedAt, at]);
+        turn.pairTool.push([startedAt, at]);
+      }
+      continue;
+    }
+
+    if (line.type === "compacted" && typeof payload.compaction_response_id === "string") {
+      // Codex records a model response for compaction, but token_count excludes
+      // its output and there's no first-token sample for the summary.
+      codexTurnFor(state, null)?.responses.delete(payload.compaction_response_id);
+      continue;
+    }
+    if (line.type === "token_usage_record") {
+      const usage = payload.usage as Record<string, unknown> | undefined;
+      if (typeof payload.response_id === "string" && asNumber(usage?.output_tokens) > 0) {
+        const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
+        codexTurnFor(state, turnId)?.responses.add(payload.response_id);
       }
       continue;
     }
@@ -1354,25 +1388,6 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
   }
 
   const speeds = codexSpeeds(state);
-  // Fallback row, for logs with no item timings at all: every measured turn span
-  // is model-side wall clock once tool execution is taken out. It covers EVERY
-  // turn — including the ones `speed` left out (replayed ancestor turns, failed
-  // turns) — because it is what the client shows when `speed` is null.
-  let totalMs = 0;
-  const sessionTool: PhaseWindow[] = [];
-  for (const id of state.order) {
-    const turn = state.turns.get(id);
-    if (!turn) continue;
-    totalMs += Math.max(0, (turn.completedAt ?? state.lastEventAt) - turn.startedAt);
-    sessionTool.push(...codexTurnToolWindows(turn));
-  }
-  const toolMs = unionMs(sessionTool);
-  const timing: TimingMetrics = {
-    totalMs,
-    toolMs,
-    requestMs: Math.max(0, totalMs - toolMs),
-    otherMs: 0,
-  };
   // The pill prefers the newest turn's rate; when that turn has no measured
   // window yet, the session's measured rate is the honest fallback.
   if (state.last) {
@@ -1388,7 +1403,7 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
     totals: state.totals,
     context: state.context,
     cost: null,
-    timing,
+    timing: speeds.timing,
     turnSpeed: speeds.turnSpeed,
     speed: speeds.speed,
   };

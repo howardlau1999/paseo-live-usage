@@ -123,10 +123,11 @@ function Details({
   const last = data.last;
   const rows: Array<{ label: string; value: string; color?: string }> = [];
 
-  // Everything below is a value the provider actually reported. Nothing is
-  // derived from a price table, a character count, or a ratio.
+  // Codex exposes per-turn first-token latency. The per-call wait is inferred
+  // from the recorded intervals, so distinguish it from a measured sample.
   const fileTps = last?.tokensPerSecond ?? null;
   const speed = data.speed;
+  const waitPrefix = data.source === "codex-session" ? "≈" : "";
   const cost = data.cost ? fmtCost(data.cost.value, data.cost.currency) : null;
   const hit = last && last.hitPct !== null ? `${last.hitPct.toFixed(1)}%` : null;
 
@@ -161,7 +162,7 @@ function Details({
     const turnTps = data.turnSpeed?.tokensPerSecond ?? null;
     if (turnTps !== null) rates.push(`本轮输出 ${fmtTps(turnTps)} t/s`);
     if (speed.tokensPerSecond != null) rates.push(`总输出 ${fmtTps(speed.tokensPerSecond)} t/s`);
-    if (speed.ttftAvgMs != null) rates.push(`首字均 ${fmtSec(speed.ttftAvgMs)}`);
+    if (speed.ttftAvgMs != null) rates.push(`首字均 ${waitPrefix}${fmtSec(speed.ttftAvgMs)}`);
     if (rates.length > 0) rows.push({ label: "速度", value: rates.join(" · ") });
   } else if (fileTps !== null) {
     rows.push({ label: "速度", value: `${fmtTps(fileTps)} t/s` });
@@ -169,8 +170,8 @@ function Details({
 
   // Durations: the total first, then only the parts the store measured.
   if (speed != null) {
-    const totalMs = speed.modelMs + speed.toolMs;
-    const parts: string[] = [`等待首字 ${fmtDur(speed.ttftMs)}`];
+    const totalMs = speed.modelMs + speed.toolMs + (speed.compactionMs ?? 0);
+    const parts: string[] = [`等待首字 ${waitPrefix}${fmtDur(speed.ttftMs)}`];
     if (speed.thinkMs !== null && speed.outMs !== null) {
       parts.push(`思考 ${fmtDur(speed.thinkMs)}`, `输出 ${fmtDur(speed.outMs)}`);
     } else {
@@ -179,6 +180,7 @@ function Details({
       parts.push(`生成 ${fmtDur(speed.decodeMs)}`);
     }
     parts.push(`工具 ${fmtDur(speed.toolMs)}`);
+    if (speed.compactionMs) parts.push(`压缩 ${fmtDur(speed.compactionMs)}`);
     rows.push({ label: "耗时", value: `总 ${fmtDur(totalMs)} = ${parts.join(" + ")}` });
   } else if (data.timing && data.timing.totalMs > 0) {
     // No per-token timing, but the store still measured these walls and they add

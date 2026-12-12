@@ -106,6 +106,8 @@ const SpeedTotalsSchema = z.object({
   modelMs: z.number(),
   /** Tool wall clock, parallel batches counted once. */
   toolMs: z.number(),
+  /** Codex context compaction, excluded from first-token waits. */
+  compactionMs: z.number().optional(),
   /** ttftMs ÷ samples — dsh's "首 token 平均 (TTFT)". */
   ttftAvgMs: z.number().nullable(),
   /** Newest single call; present where the store stamps every call (pi). */

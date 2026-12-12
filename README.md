@@ -31,7 +31,7 @@ Paseo 只把各 provider 的用量归一化了一部分：ACP provider（dsh、c
 | dsh | `~/.dsh/sessions/*/<sid>/session.v<N>.jsonl.zstd` + `session_projcache` | 每次模型调用的 in/cache/out/reasoning、上下文；**逐 chunk 时间戳**，因而能给出 dsh 同口径的首 token 平均 / 输出速度 / 模型用时 / 工具用时；日志里没有 cost 字段，所以**不显示花费** |
 | pi | `~/.pi/agent/sessions/*/*_<sid>.jsonl` + `~/.pi/agent/statusline-samples.jsonl` | 每次模型调用的 in/cache/out/reasoning；statusline 扩展逐调用写了 `ttftMs`/`decodeMs`/`out`，因而**与 dsh 同口径**；且带 provider 上报的 cost |
 | claude（含 `claude-*` 自定义 provider，如 claude-cpa） | `~/.claude/projects/*/<sid>.jsonl` | in / cache read / cache write / out / thinking；按 message id 去重（Claude Code 会重复写同一条）；**无首 token 时间**，只出单次调用速度；`cost-state` 行里的 `totalCostUSD` 是**真实花费** |
-| codex | `~/.codex/sessions/**/rollout-*<sid>.jsonl` 的 `token_count` | OpenAI 口径（input 含 cached，已归一化）、上下文窗口、按事件间隔算速度；`token_count` 是周期采样，没有首 token 时刻 |
+| codex | `~/.codex/sessions` 和 `archived_sessions` 下的 `rollout-*<sid>.jsonl` | 用量、上下文窗口、思考和输出区间、工具阻塞时间、上下文压缩时间，以及按调用估算的首字均值 |
 | devin | `~/.local/share/devin/cli/sessions.db` 的 `message_nodes` | 每次调用的 in/cache/out（Anthropic 口径）、`total_time_ms`、`ttft_ms`，**与 dsh 同口径**；工具 `chisel/tool_call_timing` 实测区间；devin 的 ACP 完全不上报用量，无花费/上下文字段 |
 | opencode | `~/.local/share/opencode/opencode.db` 的 `session_v2` / `session_message` / `session_part` | 精确 in / reasoning / out / cache read/write、花费；`time.{created,firstToken,streamed,completed}` 给出 TTFT 与 OpenCode 自己同口径的解码速度 `(output+reasoning) ÷ (streamed−firstToken)`；reasoning/tool part 时间给出思考与工具耗时 |
 | 其它（copilot/cursor/kimi…） | Paseo `agent.lastUsage` 兜底 | in/cache/out（若有）、命中率、上下文、花费；速度靠 1s 采样累计 output 求差 |
@@ -52,10 +52,10 @@ devin 的 `message_nodes` 按 `row_id` 翻页只取新行；mtime 未变时一�
 用量    11轮327步 · 命中 99.9% · $8.41 · 结束 11:58
 ```
 
-四个部分直接相加就是总时间，**不需要单独的「生成」行**（生成 = 思考 + 输出）：
+生成时间包含思考和输出。Codex 有上下文压缩记录时，总时间还会加上单列的「压缩」。
 
 ```
-总时间 = 等待首字 + 思考 + 输出 + 工具执行
+总时间 = 等待首字 + 思考 + 输出 + 工具执行 + 压缩（如有）
 ```
 
 - **等待首字**：请求发出 → 第一个 token 落下来的时间（会话里是总和；速度行的「首字均」是平均值）。
@@ -94,11 +94,21 @@ reasoning 记录的首→末，**不会被同一次调用里更晚的 `finish` �
 真实耗时），不做任何 token 估算。速度类数值一律等调用落盘后从会话文件读，所以面板里
 不会出现按字符数折算的 `≈ t/s`。
 
+### Codex 的首字均值
+
+Codex 的一轮对话可能包含多次模型调用。`task_complete.time_to_first_token_ms` 只对应本轮首次响应。
+面板的「首字均 ≈」用各轮累计等待时间除以模型调用次数，包含请求间未单独记录的调度开销。
+
+- 按轮合并 `Reasoning`、`AgentMessage` 和工具参数生成区间，重叠的毫秒只计一次。
+- 有工具参数时间戳时，用调用发出到结果返回的区间统计工具阻塞时间。命令返回后在后台继续运行的时间不计入工具。旧日志优先使用工具项的起止时间。
+- 从轮时长中扣除生成、工具阻塞和 `ContextCompaction` 覆盖的时间，余下为估算的等待时间。
+- 按 `token_usage_record.response_id` 去重统计有输出的调用，排除压缩响应。缺少响应 ID 时，按工具分隔的连续生成区间计数。
+
 ### 其它 provider
 
 - **token/s** = 该次调用 `output / 调用墙钟`（pi 是「上一条 entry → 本条落盘」；claude 同一
   message 按 thinking/text/tool_use 分多行落盘，取「首个分块之前的上一条计入 entry → 末块
-  落盘」；codex 是相邻 `token_count` 事件的累计 output 差；兜底路径是 1s 采样差）。
+  落盘」；兜底路径是 1s 采样差）。
   含首字等待，不是纯解码窗口；采样窗口 <250ms 不给值。
 - **缓存命中率** = `cacheRead / (freshInput + cacheRead + cacheWrite)`。各 provider 的
   input 语义已分别归一化（Anthropic 式 input 不含 cache；OpenAI 式含，已减掉）。
@@ -115,7 +125,7 @@ reasoning 记录的首→末，**不会被同一次调用里更晚的 `finish` �
   只在 pill 挂载时订阅（popover 关闭也保留上一轮），卸载即释放。
   中途挂载错过 `turn_started` 时等待无法测量，显示 `–` 而不是 0；
   此时若流式 chunk 已在到达，仍按 chunk 推断「轮次在跑」，相位照常累加。
-- **没有逐 token 计时数据时的耗时行**（claude / codex / 兜底，或 dsh/pi/devin 还没有调用
+- **没有生成区间时的耗时行**（claude / 旧版 codex / 兜底，或 dsh/pi/devin 还没有调用
   落盘）：只给实测的几段 —— `总 X = 模型 Y + 工具 Z`（来自 assistant→tool_result /
   task + function_call 的间隔；有未归因的时间时再追加 `其它 W`）。**不按比例摊成
   等待/思考/输出**：那些数算不出来就不显示。
@@ -137,10 +147,7 @@ cd ~/code/paseo-live-usage && npm install   # 只有 devDependencies，用于 da
 
 ## 已知限制
 
-- **等待首字/思考/输出/工具 这几项只有 dsh / pi / devin 有**：它们的存储里存了首 token
-  时刻。claude / codex 只记整条消息或周期采样，`speed` 恒为 `undefined`，面板只出单次调用的
-  `速度` 加实测耗时（模型 / 工具，有未归因时间时加 `其它`），**不会**拿别的数冒充。dsh / pi / devin 在还没有调用
-  落盘时 `speed` 为 `null`，这时同样走这套回退，而不是显示空白。
+- Claude 只记整条消息，面板显示单次调用速度和实测耗时。Codex 缺少生成区间时也会回退到模型和工具耗时。
 - pi 的 TPS/TTFT 取自 statusline 样本（按 resume 父链汇总整个 thread），而 `N 轮 M 步`
   和工具用时取自当前会话文件 —— 同一个 thread 被 resume 过时，两者的统计范围不完全重合。
 - **devin 没有思考切分**（它的 `metrics` 只有 `ttft_ms` / `total_time_ms`），

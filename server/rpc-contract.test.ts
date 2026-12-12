@@ -248,6 +248,44 @@ test("codex 工具调用参数生成窗口计入输出解码窗口，TPS 不再�
   }
 });
 
+test("codex 压缩单独计时，排除压缩响应，整秒的结束时间不截短生成窗口", async () => {
+  const s = newCodexSession();
+  try {
+    const start = T0 + 400;
+    const record = (at: number, id: string, output: number) =>
+      s.push("token_usage_record", at, {
+        turn_id: "turn", response_id: id, usage: { output_tokens: output },
+      });
+    s.taskStarted("turn", start);
+    s.item("turn", "AgentMessage", start + 1_000, start + 2_000);
+    record(start + 2_000, "r1", 50);
+    s.tokenCount(start + 2_000, { output: 50 });
+    record(start + 32_000, "summary", 1_000);
+    s.push("compacted", start + 32_000, { compaction_response_id: "summary" });
+    s.item("turn", "ContextCompaction", start + 2_000, start + 32_000);
+    s.item("turn", "AgentMessage", start + 34_000, start + 35_250);
+    record(start + 35_250, "r2", 75);
+    s.tokenCount(start + 35_250, { output: 125 });
+    s.taskComplete("turn", start + 35_250, {
+      startedAtSec: T0 / 1_000,
+      completedAtSec: T0 / 1_000 + 35,
+      durationMs: 35_250,
+      ttftMs: 1_000,
+    });
+    s.write();
+
+    const usage = await roundTrip(s.home, "codex", s.sessionId);
+    assert.equal(usage.speed?.samples, 2);
+    assert.equal(usage.speed?.compactionMs, 30_000);
+    assert.equal(usage.speed?.ttftAvgMs, 1_500);
+    assert.equal(usage.speed?.decodeMs, 2_250);
+    assert.equal(usage.speed?.modelMs, 5_250);
+    assert.deepEqual(usage.timing, { totalMs: 35_250, toolMs: 0, otherMs: 30_000, requestMs: 5_250 });
+  } finally {
+    s.cleanup();
+  }
+});
+
 test("真实 droid 快照过真实 zod schema：token 与相位分文件合并", async () => {
   const s = newDroidSession();
   try {
