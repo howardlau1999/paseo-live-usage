@@ -1,10 +1,18 @@
-import type { LiveUsageResult } from "../shared/rpc.ts";
+import type { LiveUsageResult, LiveUsageSupported } from "../shared/rpc.ts";
 
 export function fmtTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 10_000) return `${Math.round(value / 1_000)}k`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return `${Math.round(value)}`;
+}
+
+/** Cache reads/writes are separate from fresh input. Output already includes reasoning. */
+export function tokenUsageLabel(data: LiveUsageSupported): string | null {
+  const source = data.totals ?? data.last;
+  if (!source) return null;
+  const tokens = source.input + source.cacheRead + source.cacheWrite + source.output;
+  return tokens > 0 ? `${fmtTokens(tokens)} tok` : null;
 }
 
 /** Keeps the pill label from ever widening: 4 digits max, k above 1000. */
@@ -64,11 +72,8 @@ export function pillLabel(data: LiveUsageResult | undefined): string {
     null;
   if (tps !== null && tps > 0) parts.push(`${fmtTps(tps)} t/s`);
 
-  const source = totals ?? last;
-  const totalTokens = source
-    ? source.input + source.cacheRead + source.cacheWrite + source.output
-    : 0;
-  if (totalTokens > 0) parts.push(`${fmtTokens(totalTokens)} tok`);
+  const tokens = tokenUsageLabel(data);
+  if (tokens) parts.push(tokens);
 
   const hit = last?.hitPct ?? totals?.hitPct ?? null;
   const hitText = fmtHit(hit);

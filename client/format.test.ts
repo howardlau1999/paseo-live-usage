@@ -6,11 +6,11 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { LiveUsageResult } from "../shared/rpc.ts";
-import { fmtHit, pillLabel } from "./format.ts";
+import type { LiveUsageSupported } from "../shared/rpc.ts";
+import { fmtHit, pillLabel, tokenUsageLabel } from "./format.ts";
 
 /** Minimal supported payload; every field the label reads is set per test. */
-function payload(patch: Record<string, unknown>): LiveUsageResult {
+function payload(patch: Record<string, unknown>): LiveUsageSupported {
   return {
     supported: true,
     provider: "pi",
@@ -25,8 +25,19 @@ function payload(patch: Record<string, unknown>): LiveUsageResult {
     cost: null,
     timing: null,
     ...patch,
-  } as unknown as LiveUsageResult;
+  } as unknown as LiveUsageSupported;
 }
+
+test("详情和胶囊共用会话 token 总量，计入缓存读写，思考只计一次", () => {
+  const data = payload({
+    totals: { input: 100, cacheRead: 300, cacheWrite: 50, output: 200, reasoning: 80, hitPct: null },
+    last: { input: 10, cacheRead: 40, cacheWrite: 0, output: 20, reasoning: 5, hitPct: null },
+  });
+  assert.equal(tokenUsageLabel(data), "650 tok");
+  assert.equal(pillLabel(data), "650 tok");
+  assert.equal(tokenUsageLabel({ ...data, totals: null }), "70 tok");
+  assert.equal(tokenUsageLabel(payload({})), null);
+});
 
 test("完整数据：轮/步 + t/s + 总量 + 命中 + 上下文", () => {
   const label = pillLabel(

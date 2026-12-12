@@ -9,7 +9,7 @@ import type { ComponentType } from "react";
 import { useEffect } from "react";
 import { Text, View } from "react-native";
 import type { LiveUsageResult, LiveUsageSupported } from "../shared/rpc.ts";
-import { fmtClock, fmtCost, fmtDur, fmtHit, fmtSec, fmtTokens, fmtTps, pillLabel } from "./format.ts";
+import { fmtClock, fmtCost, fmtDur, fmtHit, fmtSec, fmtTokens, fmtTps, pillLabel, tokenUsageLabel } from "./format.ts";
 import { useLiveUsage } from "./use-live-usage.ts";
 import { useTurnClock, type LiveTurnClock } from "./use-turn-clock.ts";
 
@@ -198,6 +198,8 @@ function Details({
   const turns = speed != null && speed.turns > 0 ? speed.turns : data.totals?.turns;
   const steps = speed != null && speed.turns > 0 ? speed.steps : data.totals?.steps;
   if (turns != null || steps != null) usage.push(`${turns ?? 0} 轮 ${steps ?? "?"} 步`);
+  const tokens = tokenUsageLabel(data);
+  if (tokens) usage.push(`${data.totals ? "累计" : "最近"} ${tokens}`);
   if (hit !== null) usage.push(`命中 ${hit}`);
   if (cost !== null) usage.push(cost);
   if (last) usage.push(`结束 ${fmtClock(last.endedAt)}`);
