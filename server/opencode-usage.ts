@@ -15,8 +15,8 @@
  *                   `tokens` {input, output, reasoning, cache: {read, write}}.
  *                   Note OpenCode stores thinking in `reasoning`, separate from
  *                   `output`; we normalise output to include reasoning, matching
- *                   dsh/pi/claude and OpenCode's own TPS formula
- *                   (output + reasoning) / Σ(streamed − (firstToken ?? created)).
+ *                   dsh/pi/claude. Prefer (output + reasoning) / stream time,
+ *                   falling back to request throughput for buffered replies.
  *   session_part    per-message content parts (`reasoning`, `tool`, …) with
  *                   their own `data.time`: reasoning created/completed gives the
  *                   thinking window, tool ran/completed gives real tool wall
@@ -31,7 +31,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import type { UsageSnapshot } from "./collect.ts";
+import type { RateMetrics, UsageSnapshot } from "./collect.ts";
 
 const MIN_SAMPLE_MS = 250;
 /** Recent-message reseed window: in-flight rows update in place near the tail. */
@@ -123,12 +123,11 @@ interface CallTiming {
   thinkMs: number | null;
 }
 
-interface Aggregate {
+interface Aggregate extends RateMetrics {
   output: number;
   ttftMs: number;
   decodeMs: number;
   samples: number;
-  tokensPerSecond: number | null;
   thinkMs: number | null;
   outMs: number | null;
   modelMs: number;
@@ -262,9 +261,33 @@ function hitRate(input: number, cacheRead: number, cacheWrite: number): number |
   return percent(cacheRead, input + cacheRead + cacheWrite);
 }
 
-function decodeSpeed(output: number, decodeMs: number | null): number | null {
-  if (decodeMs === null || decodeMs < MIN_SAMPLE_MS) return null;
-  return output / (decodeMs / 1000);
+/**
+ * A buffered reply can deliver hundreds of tokens in a single short burst.
+ * Apply the minimum per call: adding those bursts together still measures
+ * delivery speed. Keep the matching tokens and duration in the same bucket.
+ */
+function callRate(calls: AssistantCall[]): RateMetrics {
+  let streamOutput = 0;
+  let streamMs = 0;
+  let requestOutput = 0;
+  let requestMs = 0;
+  for (const call of calls) {
+    const output = call.output + call.reasoning;
+    if (output <= 0 || call.streamed === null) continue;
+    if (call.firstToken !== null && call.streamed - call.firstToken >= MIN_SAMPLE_MS) {
+      streamOutput += output;
+      streamMs += call.streamed - call.firstToken;
+    } else if (call.created !== null && call.streamed - call.created >= MIN_SAMPLE_MS) {
+      // completed can include tool execution after the model stopped streaming.
+      requestOutput += output;
+      requestMs += call.streamed - call.created;
+    }
+  }
+  if (streamMs > 0) return { tokensPerSecond: streamOutput / (streamMs / 1_000) };
+  if (requestMs > 0) {
+    return { tokensPerSecond: requestOutput / (requestMs / 1_000), rateIncludesWait: true };
+  }
+  return { tokensPerSecond: null };
 }
 
 /** Union length of half-open intervals (parallel tools share one wall clock). */
@@ -441,6 +464,7 @@ function aggregate(calls: AssistantCall[], state: SessionState): Aggregate {
   let output = 0;
   let ttftMs = 0;
   let decodeMs = 0;
+  let modelMs = 0;
   let samples = 0;
   let thinkMs = 0;
   let thinkSamples = 0;
@@ -450,9 +474,13 @@ function aggregate(calls: AssistantCall[], state: SessionState): Aggregate {
     output += callOutput;
     const timing = callTiming(call, state.parts.get(call.id));
     if (timing.decodeMs === null) continue;
+    // Without firstToken the window spans the entire request. It contributes
+    // wall time, but neither a zero TTFT sample nor a measured decode span.
+    modelMs += (timing.ttftMs ?? 0) + timing.decodeMs;
+    if (timing.ttftMs === null) continue;
     samples += 1;
     decodeMs += timing.decodeMs;
-    ttftMs += timing.ttftMs ?? 0;
+    ttftMs += timing.ttftMs;
     if (timing.thinkMs !== null) {
       thinkMs += timing.thinkMs;
       thinkSamples += 1;
@@ -464,10 +492,10 @@ function aggregate(calls: AssistantCall[], state: SessionState): Aggregate {
     ttftMs,
     decodeMs,
     samples,
-    tokensPerSecond: decodeSpeed(output, samples > 0 ? decodeMs : null),
+    ...callRate(calls),
     thinkMs: totalThinkMs,
     outMs: totalThinkMs === null ? null : Math.max(0, decodeMs - totalThinkMs),
-    modelMs: ttftMs + decodeMs,
+    modelMs,
   };
 }
 
@@ -499,13 +527,13 @@ function sessionSnapshot(
   if (lastCall !== null) {
     const timing = callTiming(lastCall, state.parts.get(lastCall.id));
     const callOutput = lastCall.output + lastCall.reasoning;
-    const tps = decodeSpeed(callOutput, timing.decodeMs);
+    const rate = callRate([lastCall]);
     if (timing.decodeMs !== null) {
       latest = {
-        ttftMs: timing.ttftMs ?? 0,
+        ttftMs: timing.ttftMs,
         decodeMs: timing.decodeMs,
         output: callOutput,
-        tokensPerSecond: tps,
+        ...rate,
         at: lastCall.completed ?? lastCall.streamed ?? null,
         thinkMs: timing.thinkMs,
       };
@@ -524,7 +552,7 @@ function sessionSnapshot(
         lastCall.completed !== null && lastCall.created !== null
           ? Math.max(0, lastCall.completed - lastCall.created)
           : null,
-      tokensPerSecond: tps,
+      ...rate,
       hitPct: hitRate(lastCall.input, lastCall.cacheRead, lastCall.cacheWrite),
       endedAt: lastCall.completed ?? lastCall.streamed ?? null,
     };
@@ -561,8 +589,8 @@ function sessionSnapshot(
         cacheWrite: session.tokensCacheWrite,
         output,
         reasoning: session.tokensReasoning,
-        turns: users.length,
-        steps: calls.length,
+        // A session summary can outlive its message rows.
+        ...(users.length || calls.length ? { turns: users.length, steps: calls.length } : {}),
         hitPct: hitRate(session.tokensInput, session.tokensCacheRead, session.tokensCacheWrite),
       };
     }

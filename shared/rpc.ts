@@ -1,6 +1,12 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+const RateFields = {
+  tokensPerSecond: z.number().nullable(),
+  /** OpenCode request throughput includes the wait for the first token. */
+  rateIncludesWait: z.boolean().optional(),
+};
+
 const StepUsageSchema = z.object({
   /** dsh's own turn/step counters; null when the provider has no such counter. */
   turn: z.number().int().nullable(),
@@ -18,7 +24,7 @@ const StepUsageSchema = z.object({
    * for the others it is the previous countable entry.
    */
   stepMs: z.number().nullable(),
-  tokensPerSecond: z.number().nullable(),
+  ...RateFields,
   /** cacheRead / (input + cacheRead + cacheWrite), percent. */
   hitPct: z.number().nullable(),
   /** Epoch ms of the call's committed message. */
@@ -64,8 +70,7 @@ const DecodeFields = {
   decodeMs: z.number(),
   /** Calls that actually streamed, i.e. contributed TTFT and a decode span. */
   samples: z.number().int(),
-  /** output ÷ decodeMs — dsh's "输出速度 (TPS)". */
-  tokensPerSecond: z.number().nullable(),
+  ...RateFields,
   /** Σ reasoning-generation window; null when no call streamed thinking. */
   thinkMs: z.number().nullable(),
   /**
@@ -81,10 +86,10 @@ const DecodeFields = {
  * window only (no first-token wait) — that is the pill's live number.
  */
 const LatestCallSchema = z.object({
-  ttftMs: z.number(),
+  ttftMs: z.number().nullable(),
   decodeMs: z.number(),
   output: z.number(),
-  tokensPerSecond: z.number().nullable(),
+  ...RateFields,
   /** Epoch ms of the sample; null when the row carried no timestamp. */
   at: z.number().nullable(),
   /** That call's thinking window; null when the row carried no `thinkMs`. */

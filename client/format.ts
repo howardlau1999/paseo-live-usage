@@ -22,6 +22,14 @@ export function fmtTps(value: number): string {
   return value >= 100 ? `${Math.round(value)}` : value.toFixed(1);
 }
 
+export function fmtRate(
+  rate: { tokensPerSecond: number | null; rateIncludesWait?: boolean } | null | undefined,
+): string | null {
+  const tps = rate?.tokensPerSecond;
+  if (tps == null || tps <= 0 || !Number.isFinite(tps)) return null;
+  return `${fmtTps(tps)} t/s${rate?.rateIncludesWait ? "（含等待）" : ""}`;
+}
+
 /**
  * Durations in the pill: one decimal below ten seconds, whole seconds above.
  * Same shape as `fmtSec` but never wider than `14s`.
@@ -43,8 +51,8 @@ export function fmtTtft(ms: number): string {
  *   - pi reports the last sampled call (`speed.latest`), whose denominator is the
  *     decode window — the session file's per-request wall clock includes the
  *     first-token wait and would show 7 t/s for a call that decoded at 140;
- *   - a call whose decode window was too short to measure (`< MIN_SAMPLE_MS`)
- *     falls through to the session-wide decode rate, not to the wall clock;
+ *   - OpenCode flags request throughput when the stream is too short to time;
+ *   - missing call rates fall through to the session-wide rate;
  *   - providers without any decode split have one wall clock per call (`last`).
  * Missing fields are omitted rather than invented; totals fall back to `last`
  * only when the store keeps no session totals.
@@ -64,13 +72,8 @@ export function pillLabel(data: LiveUsageResult | undefined): string {
   }
 
   // Only measured rates ever reach the label.
-  const tps =
-    data.turnSpeed?.tokensPerSecond ??
-    data.speed?.latest?.tokensPerSecond ??
-    data.speed?.tokensPerSecond ??
-    data.last?.tokensPerSecond ??
-    null;
-  if (tps !== null && tps > 0) parts.push(`${fmtTps(tps)} t/s`);
+  const rate = fmtRate(data.turnSpeed) ?? fmtRate(speed?.latest) ?? fmtRate(speed) ?? fmtRate(last);
+  if (rate) parts.push(rate);
 
   const tokens = tokenUsageLabel(data);
   if (tokens) parts.push(tokens);

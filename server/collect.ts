@@ -40,7 +40,13 @@ export type UsageSource =
   | "opencode-db"
   | "paseo-usage";
 
-export interface StepMetrics {
+export interface RateMetrics {
+  tokensPerSecond: number | null;
+  /** OpenCode uses request throughput when no reliable stream window exists. */
+  rateIncludesWait?: boolean;
+}
+
+export interface StepMetrics extends RateMetrics {
   /** dsh's own turn/step counters; null when the provider has no such counter. */
   turn: number | null;
   step: number | null;
@@ -50,7 +56,6 @@ export interface StepMetrics {
   cacheRead: number;
   cacheWrite: number;
   stepMs: number | null;
-  tokensPerSecond: number | null;
   hitPct: number | null;
   endedAt: number | null;
 }
@@ -104,7 +109,7 @@ export interface TimingMetrics {
  * wait for the first streamed chunk is TTFT, the rest of the call is the decode
  * window, and tool execution sits outside both.
  */
-export interface DecodeSpeedMetrics {
+export interface DecodeSpeedMetrics extends RateMetrics {
   /** Σ output tokens over the calls. */
   output: number;
   /** Σ (first chunk − step/start). */
@@ -113,8 +118,6 @@ export interface DecodeSpeedMetrics {
   decodeMs: number;
   /** Calls that actually streamed, i.e. contributed TTFT and a decode span. */
   samples: number;
-  /** output ÷ decodeMs — dsh's "输出速度 (TPS)". */
-  tokensPerSecond: number | null;
   /** Σ reasoning-generation window; null when no call streamed thinking. */
   thinkMs: number | null;
   /**
@@ -140,20 +143,14 @@ export interface SpeedMetrics extends DecodeSpeedMetrics {
   compactionMs?: number;
   /** ttftMs ÷ samples — dsh's "首 token 平均 (TTFT)". */
   ttftAvgMs: number | null;
-  /**
-   * Newest single call, exactly as the store measured it. pi's statusline writes
-   * one row per call, so this is the only place the plugin can show a real
-   * "latest" speed: `tokensPerSecond` here divides by the decode window, not by a
-   * request wall clock that includes the first-token wait.
-   */
+  /** Most recent call for providers with individual timing records. */
   latest?: LatestCallMetrics | null;
 }
 
-export interface LatestCallMetrics {
-  ttftMs: number;
+export interface LatestCallMetrics extends RateMetrics {
+  ttftMs: number | null;
   decodeMs: number;
   output: number;
-  tokensPerSecond: number | null;
   /** Epoch ms of the sample, or null when the row carried no `t`. */
   at: number | null;
   /** That call's thinking window; null when the row carried no `thinkMs`. */
@@ -681,6 +678,7 @@ interface ClaudeMessage {
 interface ClaudeState {
   last: StepMetrics | null;
   totals: TotalsMetrics;
+  prompts: Set<string>;
   /** Claude Code writes the same assistant message more than once; key by message id. */
   messages: Map<string, ClaudeMessage>;
   prevAt: number | null;
@@ -719,12 +717,28 @@ function isClaudeToolResult(message: Record<string, unknown> | undefined): boole
   );
 }
 
+/** Claude also stores summaries, harness events and background notifications as user rows. */
+function isClaudePrompt(line: Record<string, unknown>): boolean {
+  const origin = line.origin as { kind?: unknown } | undefined;
+  return (
+    line.rowSource !== "harness" &&
+    line.promptSource !== "system" &&
+    line.turnOrigin !== "task_notification" &&
+    origin?.kind !== "task-notification" &&
+    line.isCompactSummary !== true &&
+    line.isVisibleInTranscriptOnly !== true &&
+    line.turnCompanion !== true &&
+    line.isSidechain !== true
+  );
+}
+
 function claudeSnapshot(path: string, now: number): UsageSnapshot {
   let state = claudeStates.get(path);
   if (!state) {
     state = {
       last: null,
       totals: makeTotals(0, 0, 0, 0),
+      prompts: new Set(),
       messages: new Map(),
       prevAt: null,
       inFlight: false,
@@ -762,7 +776,11 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
         }
         if (state.pendingToolCalls > 0) state.pendingToolCalls -= 1;
       } else {
-        // A real prompt starts a new turn; idle between turns is not counted.
+        if (isClaudePrompt(line)) {
+          const id = line.turnPromptId ?? line.promptId ?? line.uuid;
+          state.prompts.add(typeof id === "string" ? id : `prompt-${state.prompts.size}`);
+        }
+        // A prompt or a system continuation starts a new request window.
         state.inTurn = true;
         state.pendingToolCalls = 0;
       }
@@ -780,6 +798,10 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
       continue;
     }
 
+    if (type === "assistant" && (message?.model === "<synthetic>" || line.isApiErrorMessage === true)) {
+      state.inFlight = false;
+      continue;
+    }
     if (type !== "assistant" || !message?.usage) {
       // Bookkeeping entries (queue-operation, attachment, progress, last-prompt, mode…)
       // are written both mid-turn and between turns, and their gap is never provably
@@ -855,7 +877,9 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
     sourceAgeMs: Math.max(0, now - state.changeAt),
     inFlight: state.inFlight,
     last: state.last,
-    totals: state.totals.output > 0 || state.totals.input > 0 ? state.totals : null,
+    totals: state.prompts.size || state.messages.size
+      ? { ...state.totals, turns: state.prompts.size, steps: state.messages.size }
+      : null,
     context: null,
     cost: state.costUsd > 0 ? { value: state.costUsd, currency: "USD" } : null,
     timing: finalizeTiming(state.timing),

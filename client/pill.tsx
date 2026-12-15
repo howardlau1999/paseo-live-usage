@@ -9,7 +9,7 @@ import type { ComponentType } from "react";
 import { useEffect } from "react";
 import { Text, View } from "react-native";
 import type { LiveUsageResult, LiveUsageSupported } from "../shared/rpc.ts";
-import { fmtClock, fmtCost, fmtDur, fmtHit, fmtSec, fmtTokens, fmtTps, pillLabel, tokenUsageLabel } from "./format.ts";
+import { fmtClock, fmtCost, fmtDur, fmtHit, fmtRate, fmtSec, fmtTokens, pillLabel, tokenUsageLabel } from "./format.ts";
 import { useLiveUsage } from "./use-live-usage.ts";
 import { useTurnClock, type LiveTurnClock } from "./use-turn-clock.ts";
 
@@ -125,7 +125,7 @@ function Details({
 
   // Codex exposes per-turn first-token latency. The per-call wait is inferred
   // from the recorded intervals, so distinguish it from a measured sample.
-  const fileTps = last?.tokensPerSecond ?? null;
+  const fileRate = fmtRate(last);
   const speed = data.speed;
   const waitPrefix = data.source === "codex-session" ? "≈" : "";
   const cost = data.cost ? fmtCost(data.cost.value, data.cost.currency) : null;
@@ -148,28 +148,38 @@ function Details({
   const latest = speed?.latest ?? null;
   if (latest != null) {
     const bits: string[] = [];
-    if (latest.tokensPerSecond !== null) bits.push(`${fmtTps(latest.tokensPerSecond)} t/s`);
-    bits.push(`首字 ${fmtSec(latest.ttftMs)}`, `输出 ${fmtTokens(latest.output)} tok`);
+    const latestRate = fmtRate(latest);
+    if (latestRate) bits.push(latestRate);
+    if (latest.ttftMs != null) bits.push(`首字 ${fmtSec(latest.ttftMs)}`);
+    bits.push(`输出 ${fmtTokens(latest.output)} tok`);
     if (latest.at !== null) bits.push(fmtClock(latest.at));
     rows.push({ label: "最近", value: bits.join(" · ") });
   }
 
-  // Rates. `speed` carries the measured per-turn and whole-session rates, which
-  // only exist where the log timestamps every streamed chunk. The rest have just
-  // one call's wall clock, so that single measured rate is what they get.
-  if (speed != null) {
+  // OpenCode can retain token totals after the individual messages are gone.
+  const missingTiming = data.source === "opencode-db" && speed?.samples === 0 && speed.modelMs === 0;
+  if (missingTiming && (data.totals || last)) {
+    rows.push({ label: "速度", value: "缺少调用计时" });
+  } else if (speed != null) {
     const rates: string[] = [];
-    const turnTps = data.turnSpeed?.tokensPerSecond ?? null;
-    if (turnTps !== null) rates.push(`本轮输出 ${fmtTps(turnTps)} t/s`);
-    if (speed.tokensPerSecond != null) rates.push(`总输出 ${fmtTps(speed.tokensPerSecond)} t/s`);
+    const turnRate = fmtRate(data.turnSpeed);
+    const sessionRate = fmtRate(speed);
+    if (turnRate) rates.push(`本轮输出 ${turnRate}`);
+    if (sessionRate) rates.push(`总输出 ${sessionRate}`);
     if (speed.ttftAvgMs != null) rates.push(`首字均 ${waitPrefix}${fmtSec(speed.ttftAvgMs)}`);
     if (rates.length > 0) rows.push({ label: "速度", value: rates.join(" · ") });
-  } else if (fileTps !== null) {
-    rows.push({ label: "速度", value: `${fmtTps(fileTps)} t/s` });
+  } else if (fileRate !== null) {
+    rows.push({ label: "速度", value: fileRate });
   }
 
   // Durations: the total first, then only the parts the store measured.
-  if (speed != null) {
+  if (speed && data.source === "opencode-db" && speed.modelMs > speed.ttftMs + speed.decodeMs) {
+    // Some requests lack a first-token timestamp, so only their total is known.
+    rows.push({
+      label: "耗时",
+      value: `总 ${fmtDur(speed.modelMs + speed.toolMs)} = 模型 ${fmtDur(speed.modelMs)} + 工具 ${fmtDur(speed.toolMs)}`,
+    });
+  } else if (speed != null && !missingTiming) {
     const totalMs = speed.modelMs + speed.toolMs + (speed.compactionMs ?? 0);
     const parts: string[] = [`等待首字 ${waitPrefix}${fmtDur(speed.ttftMs)}`];
     if (speed.thinkMs !== null && speed.outMs !== null) {

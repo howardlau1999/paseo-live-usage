@@ -13,7 +13,7 @@
  *   node --test
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -79,6 +79,86 @@ test("真实 opencode SQLite 快照过真实 zod schema，解码速度与推理�
     assert.equal(parsed.totals?.output, 150);
     assert.equal(parsed.totals?.reasoning, 50);
     assert.equal(pillLabel(parsed), "1 轮 1 步 · 75.0 t/s · 10k tok · 命中 90%");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("OpenCode 短响应按请求耗时显示含等待的速度，不把多次短响应合成解码样本", async () => {
+  const s = newOpencodeSession();
+  try {
+    s.addUser(T0);
+    const tokens = { input: 100, output: 150, reasoning: 50, cacheRead: 0, cacheWrite: 0 };
+    s.addAssistant({
+      created: T0, firstToken: T0 + 9_870, streamed: T0 + 10_000,
+      completed: T0 + 15_000, tokens,
+    });
+    const first = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(first.last?.tokensPerSecond, 20);
+    assert.equal(first.last?.rateIncludesWait, true);
+    assert.equal(first.speed?.latest?.rateIncludesWait, true);
+    assert.equal(pillLabel(first), "1 轮 1 步 · 20.0 t/s（含等待） · 300 tok · 命中 0.0%");
+
+    s.addAssistant({
+      created: T0 + 15_000, firstToken: T0 + 34_850, streamed: T0 + 35_000,
+      completed: T0 + 42_000, tokens: { ...tokens, output: 650 },
+    });
+    const both = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(both.speed?.decodeMs, 280);
+    assert.equal(both.speed?.tokensPerSecond, 30);
+    assert.equal(both.speed?.rateIncludesWait, true);
+    assert.equal(both.turnSpeed?.tokensPerSecond, 30);
+    assert.equal(both.turnSpeed?.rateIncludesWait, true);
+    assert.equal(both.speed?.latest?.tokensPerSecond, 35);
+
+    s.addAssistant({
+      created: T0 + 42_000, firstToken: T0 + 43_000, streamed: T0 + 45_000,
+      completed: T0 + 46_000, tokens,
+    });
+    const mixed = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(mixed.speed?.output, 1_100);
+    assert.equal(mixed.speed?.tokensPerSecond, 100);
+    assert.equal(mixed.turnSpeed?.tokensPerSecond, 100);
+    assert.equal(mixed.turnSpeed?.rateIncludesWait, undefined);
+    assert.doesNotMatch(pillLabel(mixed), /含等待/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("OpenCode 仅有用量汇总或缺少流结束时间时不推算速度", async () => {
+  const s = newOpencodeSession();
+  try {
+    const tokens = { input: 416, output: 150, reasoning: 50, cacheRead: 0, cacheWrite: 0 };
+    s.setSession({ ...tokens, timeUpdated: T0 });
+    const summary = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(summary.speed?.samples, 0);
+    assert.equal(summary.speed?.tokensPerSecond, null);
+    assert.equal(pillLabel(summary), "616 tok · 命中 0.0%");
+
+    s.addUser(T0);
+    s.addAssistant({ created: T0, completed: T0 + 15_000, tokens });
+    const untimed = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(untimed.last?.tokensPerSecond, null);
+    assert.doesNotMatch(pillLabel(untimed), /t\/s/);
+
+    s.addAssistant({ created: T0 + 15_000, streamed: T0 + 19_000, completed: T0 + 20_000, tokens });
+    const noFirstToken = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(noFirstToken.speed?.tokensPerSecond, 50);
+    assert.equal(noFirstToken.speed?.rateIncludesWait, true);
+    assert.equal(noFirstToken.speed?.ttftAvgMs, null);
+    assert.equal(noFirstToken.speed?.latest?.ttftMs, null);
+    assert.equal(noFirstToken.speed?.modelMs, 4_000);
+    assert.match(pillLabel(noFirstToken), /50\.0 t\/s（含等待）/);
+
+    s.addAssistant({
+      created: T0 + 20_000, firstToken: T0 + 21_000, streamed: T0 + 23_000,
+      completed: T0 + 24_000, tokens,
+    });
+    const mixed = await roundTrip(s.home, "opencode", s.sessionId);
+    assert.equal(mixed.speed?.ttftAvgMs, 1_000);
+    assert.equal(mixed.speed?.modelMs, 7_000);
+    assert.equal(mixed.speed?.tokensPerSecond, 100);
   } finally {
     s.cleanup();
   }
@@ -199,11 +279,56 @@ test("没有逐 token 计时的 provider：speed/turnSpeed 过 schema 后是 und
     const parsed = await roundTrip(home, "claude", sessionId);
     assert.equal(parsed.source, "claude-session");
     assert.equal(parsed.totals?.output, 5);
+    assert.equal(parsed.totals?.turns, 1);
+    assert.equal(parsed.totals?.steps, 1);
+    assert.match(pillLabel(parsed), /^1 轮 1 步 · 1\.0 t\/s/);
     // `undefined` is what tells the client "this store has no per-token timing",
     // so it must not be coalesced to null anywhere along the way.
     assert.equal(parsed.speed, undefined);
     assert.equal(parsed.turnSpeed, undefined);
     assert.deepEqual(parsed.cost, { value: 0.22049159999999998, currency: "USD" });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Claude 轮次按用户提问去重，多段回复与工具回执不会重复计步", async () => {
+  const home = mkdtempSync(join(tmpdir(), "live-usage-claude-turns-"));
+  const sessionId = "test-claude-turns";
+  try {
+    const dir = join(home, ".claude", "projects", "--test--");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, `${sessionId}.jsonl`);
+    const user = { type: "user", promptId: "p1", message: { content: "hello" } };
+    const reply = (id: string, type: string) => ({
+      type: "assistant",
+      message: { id, usage: { input_tokens: 10, output_tokens: 50 }, content: [{ type }] },
+    });
+    const append = (rows: unknown[]) => appendFileSync(path, rows.map(row => JSON.stringify(row) + "\n").join(""));
+    append([user]);
+    const pending = await roundTrip(home, "claude", sessionId);
+    assert.equal(pillLabel(pending), "1 轮 0 步");
+    append([
+      { ...user, uuid: "copy" },
+      reply("m1", "thinking"),
+      reply("m1", "tool_use"),
+      { type: "user", message: { content: [{ type: "tool_result" }] } },
+      { ...user, promptId: "meta", isMeta: true },
+      { ...user, promptId: "summary", isCompactSummary: true },
+      { ...user, promptId: "harness", rowSource: "harness" },
+      { ...user, promptId: "notification", turnOrigin: "task_notification" },
+      { ...user, promptId: "background", origin: { kind: "task-notification" } },
+      { ...reply("error", "text"), isApiErrorMessage: true },
+      reply("m2", "text"),
+      { ...user, promptId: "p2" },
+      reply("m3", "text"),
+    ]);
+    const parsed = await roundTrip(home, "claude", sessionId);
+    assert.equal(parsed.totals?.turns, 2);
+    assert.equal(parsed.totals?.steps, 3);
+    assert.equal(parsed.totals?.output, 150);
+    assert.match(pillLabel(parsed), /^2 轮 3 步 · 180 tok/);
+    assert.deepEqual((await roundTrip(home, "claude", sessionId)).totals, parsed.totals);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
