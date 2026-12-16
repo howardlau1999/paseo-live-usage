@@ -1,4 +1,4 @@
-import type { LiveUsageResult, LiveUsageSupported } from "../shared/rpc.ts";
+import type { LiveUsageResult, LiveUsageSupported, LiveUsageTotals, SubagentUsage } from "../shared/rpc.ts";
 
 export function fmtTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
@@ -8,11 +8,51 @@ export function fmtTokens(value: number): string {
 }
 
 /** Cache reads/writes are separate from fresh input. Output already includes reasoning. */
+function tokenCount(source: LiveUsageTotals): number {
+  return source.input + source.cacheRead + source.cacheWrite + source.output;
+}
+
 export function tokenUsageLabel(data: LiveUsageSupported): string | null {
   const source = data.totals ?? data.last;
   if (!source) return null;
-  const tokens = source.input + source.cacheRead + source.cacheWrite + source.output;
+  const tokens = tokenCount(source);
   return tokens > 0 ? `${fmtTokens(tokens)} tok` : null;
+}
+
+export function subagentSummary(entries: SubagentUsage[], parent: LiveUsageResult, partial: boolean) {
+  let tokens = 0;
+  let counted = 0;
+  let turns = 0;
+  let steps = 0;
+  let measured = 0;
+  for (const { usage } of entries) {
+    // A last-call fallback is useful in the individual row but is not a total.
+    if (!usage?.totals) continue;
+    const value = tokenCount(usage.totals);
+    if (value > 0) {
+      tokens += value;
+      counted++;
+    }
+    const counts = usage.speed?.turns ? usage.speed : usage.totals;
+    if (counts.turns != null && counts.steps != null) {
+      turns += counts.turns;
+      steps += counts.steps;
+      measured++;
+    }
+  }
+  const bits: string[] = [];
+  if (measured === entries.length) bits.push(`${turns} 轮 ${steps} 步`);
+  if (counted < entries.length) bits.push(`已统计 ${counted}/${entries.length} 个`);
+  if (counted) bits.push(`${fmtTokens(tokens)} tok`);
+  // Some other providers (notably Droid) already report inclusive usage.
+  const parentTotals = parent.supported &&
+    ["codex-session", "claude-session", "opencode-db", "agy-db"].includes(parent.source)
+    ? parent.totals : null;
+  return {
+    subtotal: bits.join(" · "),
+    combined: !partial && counted === entries.length && parentTotals && tokenCount(parentTotals) > 0
+      ? `${fmtTokens(tokenCount(parentTotals) + tokens)} tok` : null,
+  };
 }
 
 /** Keeps the pill label from ever widening: 4 digits max, k above 1000. */

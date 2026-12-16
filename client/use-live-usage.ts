@@ -1,6 +1,6 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
-import { liveUsageGet, type LiveUsageResult } from "../shared/rpc.ts";
+import { liveUsageGet, subagentUsageGet, type LiveUsageResult } from "../shared/rpc.ts";
 
 /**
  * Polls the daemon once a second while the pill is mounted. The server resolves
@@ -16,6 +16,18 @@ export function useLiveUsage(agentId: string) {
     enabled: agentId.length > 0,
     staleTime: 500,
     refetchInterval: 1000,
+    retry: false,
+  });
+}
+
+/** Keep child transcript reads off the one-second composer poll. */
+export function useSubagentUsage(agentId: string) {
+  const get = useRpc(subagentUsageGet);
+  return useQuery({
+    queryKey: ["live-usage-subagents", agentId],
+    queryFn: () => get({ agentId }),
+    enabled: agentId.length > 0,
+    refetchInterval: 3_000,
     retry: false,
   });
 }

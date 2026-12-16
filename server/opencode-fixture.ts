@@ -52,6 +52,8 @@ export class OpencodeSession {
     this.db.exec(`
       CREATE TABLE session_v2 (
         id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        agent TEXT,
         tokens_input INTEGER NOT NULL DEFAULT 0,
         tokens_output INTEGER NOT NULL DEFAULT 0,
         tokens_reasoning INTEGER NOT NULL DEFAULT 0,

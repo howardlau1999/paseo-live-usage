@@ -6,11 +6,13 @@ import type {
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { ComponentType } from "react";
-import { useEffect } from "react";
-import { Text, View } from "react-native";
-import type { LiveUsageResult, LiveUsageSupported } from "../shared/rpc.ts";
-import { fmtClock, fmtCost, fmtDur, fmtHit, fmtRate, fmtSec, fmtTokens, pillLabel, tokenUsageLabel } from "./format.ts";
-import { useLiveUsage } from "./use-live-usage.ts";
+import { useEffect, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
+import type { LiveUsageSupported, SubagentUsage } from "../shared/rpc.ts";
+import { fmtClock, fmtCost, fmtDur, fmtHit, fmtRate, fmtSec, fmtTokens, pillLabel, subagentSummary, tokenUsageLabel } from "./format.ts";
+import { useLiveUsage, useSubagentUsage } from "./use-live-usage.ts";
+import { EMPTY_CLOCK } from "./turn-clock.ts";
 import { useTurnClock, type LiveTurnClock } from "./use-turn-clock.ts";
 
 function hitColor(theme: PluginTheme, hit: number | null): string {
@@ -218,15 +220,7 @@ function Details({
   }
 
   return (
-    <View
-      style={{
-        gap: 10,
-        minWidth: 360,
-        maxWidth: 560,
-        paddingHorizontal: 16,
-        paddingVertical: 14,
-      }}
-    >
+    <View style={{ gap: 10 }}>
       <Text
         style={{
           color: theme.colors.foreground,
@@ -245,31 +239,84 @@ function Details({
   );
 }
 
+function SubagentRow({ entry, theme, open }: {
+  entry: SubagentUsage;
+  theme: PluginTheme;
+  open: () => void;
+}) {
+  const { name, provider, usage } = entry;
+  const label = usage && pillLabel(usage);
+  return (
+    <Pressable
+      disabled={!usage}
+      accessibilityRole="button"
+      accessibilityLabel={`查看 ${name} 用量`}
+      onPress={open}
+      style={({ pressed }) => ({
+        flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 6,
+        opacity: pressed ? 0.6 : 1,
+      })}
+    >
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+          {name}
+          <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}> · {provider}</Text>
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          {label && label !== "–" ? label : "暂无用量"}
+        </Text>
+      </View>
+      {usage && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 18 }}>›</Text>}
+    </Pressable>
+  );
+}
+
 export function UsageDetails(props: PluginButtonContentProps) {
   const agentId = props.context === "agent" ? props.agentId : "";
   const { data } = useLiveUsage(agentId);
+  const children = useSubagentUsage(agentId);
   const clock = useTurnClock(agentId);
-  if (agentId.length === 0) return null;
-  if (!data) {
-    return (
-      <View style={{ paddingHorizontal: 16, paddingVertical: 14 }}>
-        <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-          读取中…
-        </Text>
-      </View>
-    );
-  }
-  if (!data.supported) {
-    return (
-      <View style={{ gap: 8, paddingHorizontal: 16, paddingVertical: 14 }}>
-        <Text style={{ color: props.theme.colors.foreground, fontSize: 16, lineHeight: 22 }}>
-          实时用量
-        </Text>
-        <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-          {data.reason}
-        </Text>
-      </View>
-    );
-  }
-  return <Details data={data} theme={props.theme} clock={clock} />;
+  const [selected, setSelected] = useState<string | null>(null);
+  if (!agentId) return null;
+  const theme = props.theme;
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 };
+  const entries = children.data?.entries ?? [];
+  const partial = children.isError || children.data?.partial === true;
+  const child = entries.find(entry => entry.id === selected);
+  const summary = data && entries.length ? subagentSummary(entries, data, partial) : null;
+  return (
+    <ScrollView
+      key={child?.id ?? "parent"}
+      style={{ minWidth: 280, maxWidth: 560, maxHeight: 400 }}
+      contentContainerStyle={{ gap: 10, paddingHorizontal: 12, paddingVertical: 12 }}
+    >
+      {child?.usage ? (
+        <>
+          <Pressable accessibilityRole="button" onPress={() => setSelected(null)} style={{ paddingVertical: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>‹ 返回主会话</Text>
+          </Pressable>
+          <Text style={muted}>{child.name}</Text>
+          <Details data={child.usage} theme={theme} clock={EMPTY_CLOCK} />
+        </>
+      ) : (
+        <>
+          {data?.supported ? (
+            <Details data={data} theme={theme} clock={clock} />
+          ) : (
+            <Text style={muted}>{data?.reason ?? "读取中…"}</Text>
+          )}
+          {summary && (
+            <View style={{ gap: 6 }}>
+              <Row label={`子代理（${entries.length}）`} value={summary.subtotal} theme={theme} />
+              {summary.combined && <Row label="主会话与子代理合计" value={summary.combined} theme={theme} />}
+              {entries.map(entry => (
+                <SubagentRow key={entry.id} entry={entry} theme={theme} open={() => setSelected(entry.id)} />
+              ))}
+            </View>
+          )}
+          {partial && <Text style={muted}>部分子代理信息暂时无法读取</Text>}
+        </>
+      )}
+    </ScrollView>
+  );
 }

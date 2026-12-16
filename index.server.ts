@@ -1,9 +1,10 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { liveUsageGet } from "./shared/rpc.ts";
+import { liveUsageGet, subagentUsageGet } from "./shared/rpc.ts";
 import { collectUsage, type LastUsageLike } from "./server/collect.ts";
 import { toUsagePayload } from "./server/payload.ts";
 import { pickAgentSessionId } from "./server/session-id.ts";
+import { collectSubagents } from "./server/subagents.ts";
 
 interface ResolvedTarget {
   provider: string | null;
@@ -76,6 +77,11 @@ export default function contribute(server: PluginServerContext) {
         reason: error instanceof Error ? error.message : String(error),
       };
     }
+  });
+
+  server.handle(subagentUsageGet, async ({ agentId }, { paseo }) => {
+    const parent = await resolveTarget(paseo, agentId, {});
+    return collectSubagents(paseo.agents, agentId, parent);
   });
 
   return () => {

@@ -434,6 +434,12 @@ function readSessionState(
 
 const CONV_DIR_SUFFIX = join(".gemini", "antigravity-cli", "conversations");
 
+/** A parent link must be explicit. The newest unclaimed DB may be unrelated. */
+export function agyConversationId(sessionId: string, home: string): string {
+  if (existsSync(join(home, CONV_DIR_SUFFIX, `${sessionId}.db`))) return sessionId;
+  return readSessionState(home)[sessionId]?.conversationId ?? sessionId;
+}
+
 /**
  * Resolve the conversation db for an ACP session. The adapter only fills
  * `conversationId` once the StreamPoller diffs the directory mid-turn, and it

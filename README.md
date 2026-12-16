@@ -41,6 +41,21 @@ devin 的 `message_nodes` 按 `row_id` 翻页只取新行；mtime 未变时一�
 
 ## 指标口径
 
+### 子代理用量
+
+点开主会话的「实时用量」，可以看到直属子代理的小计和列表。点一项查看该代理自己的速度、耗时、轮数、步数和用量。列表仅在详情打开时每 3 秒刷新，收起的卡片仍显示主会话数据。
+
+插件按同一台 Paseo 主机上的 `paseo.parent-agent-id` 查找派发的任务，包括已归档的任务。它还会读取以下原生子会话，同一会话只统计一次。
+
+| 来源 | 关联方式 |
+| --- | --- |
+| agy | `conversation_summaries.parent_conversation_id` |
+| Codex | `thread_spawn_edges` 或主日志中的 `SubAgentActivity`。按 `subagent_history_start_ordinal` 跳过继承的历史 |
+| Claude Code | `subagents/agent-*.jsonl` 和主日志中按 `agentId` 区分的侧链 |
+| OpenCode | `session_v2.parent_id` |
+
+子代理小计只累加有会话总量的记录，缺失时显示覆盖数量。上表四种来源的主会话和所有直属子代理都有累计用量时，详情另列 token 合计。并行任务的速度和耗时分别展示。
+
 ### 面板上的每个词（先定义，再看数）
 
 面板顺序是**先本轮、后会话**，时间先总后分：

@@ -186,6 +186,21 @@ export const liveUsageGet = defineRpc({
   output: OutputSchema,
 });
 
+const SubagentSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  usage: SupportedSchema.nullable(),
+});
+
+/** Only requested while the usage popover is open. */
+export const subagentUsageGet = defineRpc({
+  name: "live-usage.subagents",
+  input: z.object({ agentId: z.string().min(1) }),
+  output: z.object({ entries: z.array(SubagentSchema), partial: z.boolean() }),
+});
+
+export type SubagentUsage = z.infer<typeof SubagentSchema>;
 export type LiveUsageResult = z.infer<typeof OutputSchema>;
 export type LiveUsageSupported = z.infer<typeof SupportedSchema>;
 export type LiveUsageStep = z.infer<typeof StepUsageSchema>;

@@ -70,6 +70,9 @@ export function readAppendedJsonl(path: string): unknown[] {
       }
       newline = state.pending.indexOf(0x0a);
     }
+    // A subarray pins the whole transcript, even for an empty tail. Only the
+    // unfinished line needs to survive a poll, especially across many children.
+    if (state.pending.byteOffset > 0) state.pending = Buffer.from(state.pending);
   }
 
   if (state.offset === stat.size) {

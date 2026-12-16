@@ -16,9 +16,11 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { liveUsageGet, type LiveUsageSupported } from "../shared/rpc.ts";
+import { liveUsageGet, subagentUsageGet, type LiveUsageSupported } from "../shared/rpc.ts";
 import { collectUsage } from "./collect.ts";
+import { collectSubagents } from "./subagents.ts";
 import { toUsagePayload } from "./payload.ts";
 import { newSession, step, T0 } from "./dsh-fixture.ts";
 import { newCodexSession } from "./codex-fixture.ts";
@@ -661,6 +663,35 @@ test("antigravity 的 TTFT、思考/输出拆分、工具耗时与命中率过�
     assert.equal(parsed.speed?.latest?.ttftMs, 3_200);
     assert.equal(parsed.totals?.hitPct, 90);
     assert.equal(pillLabel(parsed), "1 轮 1 步 · 150 t/s · 50k tok · 命中 90% · 5% ctx");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("agy 子代理按父会话 ID 关联，缺失的子库不能误读最近活跃的会话", async () => {
+  const s = newAgySession();
+  try {
+    s.addTurn(1, [genBlob({ input: 120, output: 60, cached: 200 })]);
+    // Make this real conversation eligible for the legacy unclaimed DB fallback.
+    rmSync(join(s.home, ".agy-acp-state", "sessions.json"));
+    const db = new DatabaseSync(join(s.home, ".gemini/antigravity-cli/conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT, agent_name TEXT);
+      INSERT INTO conversation_summaries VALUES ('missing','actual','research'), ('other','elsewhere','research');
+    `);
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, 'actual', 'research')").run(s.conversationId);
+    db.close();
+    const sessionId = 'plugin:{"version":1,"data":{"sessionId":"actual"}}';
+    const result = await collectSubagents(
+      { list: async () => { throw new Error("unavailable"); } },
+      "root", { home: s.home, provider: "antigravity", sessionId },
+    );
+    const { entries, partial } = await subagentUsageGet.output.parseAsync(result);
+    assert.equal(partial, true);
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].usage, null);
+    assert.equal(entries[1].usage?.totals?.output, 60);
+    assert.match(pillLabel(entries[1].usage!), /1 轮 1 步 .*380 tok/);
   } finally {
     s.cleanup();
   }

@@ -419,7 +419,7 @@ function codexHomeRoots(home: string, provider: string | null): string[] {
  * Paseo plugin providers can persist their native handle inside
  * `plugin:{"version":1,"data":{"sessionId":"…"}}`; adapters want the inner id.
  */
-function unwrapPluginSessionId(sessionId: string | null): string | null {
+export function unwrapPluginSessionId(sessionId: string | null): string | null {
   if (!sessionId || !sessionId.startsWith("plugin:")) return sessionId;
   try {
     const parsed = JSON.parse(sessionId.slice("plugin:".length)) as {
@@ -692,7 +692,9 @@ interface ClaudeState {
   changeAt: number;
 }
 
-const claudeStates = new Map<string, ClaudeState>();
+// The empty key is the transcript itself. Older Claude logs also embed other
+// agents' rows here, each with a separate clock and message identity space.
+const claudeStates = new Map<string, Map<string, ClaudeState>>();
 
 function claudeToolUseCount(message: Record<string, unknown> | undefined): number {
   const content = message?.content;
@@ -727,13 +729,12 @@ function isClaudePrompt(line: Record<string, unknown>): boolean {
     origin?.kind !== "task-notification" &&
     line.isCompactSummary !== true &&
     line.isVisibleInTranscriptOnly !== true &&
-    line.turnCompanion !== true &&
-    line.isSidechain !== true
+    line.turnCompanion !== true
   );
 }
 
-function claudeSnapshot(path: string, now: number): UsageSnapshot {
-  let state = claudeStates.get(path);
+function claudeState(states: Map<string, ClaudeState>, id: string, now: number): ClaudeState {
+  let state = states.get(id);
   if (!state) {
     state = {
       last: null,
@@ -748,12 +749,18 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
       costUsd: 0,
       changeAt: now,
     };
-    claudeStates.set(path, state);
+    states.set(id, state);
   }
-  const lines = readAppendedJsonl(path);
-  if (lines.length > 0) state.changeAt = now;
+  return state;
+}
 
-  for (const raw of lines) {
+function readClaudeStates(path: string, now: number, subagent: boolean): Map<string, ClaudeState> {
+  let states = claudeStates.get(path);
+  if (!states) {
+    states = new Map();
+    claudeStates.set(path, states);
+  }
+  for (const raw of readAppendedJsonl(path)) {
     const line = raw as Record<string, unknown>;
     const at = parseTime(line.timestamp);
     const type = line.type;
@@ -763,6 +770,10 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
     // treating them as real prompts would re-anchor an in-flight request and
     // wipe the outstanding tool-call count.
     if (line.isMeta === true) continue;
+    const inline = !subagent && line.isSidechain === true;
+    if (inline && !line.agentId) continue;
+    const state = claudeState(states, inline ? String(line.agentId) : "", now);
+    state.changeAt = now;
 
     if (type === "user") {
       if (isClaudeToolResult(message)) {
@@ -871,7 +882,10 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
     state.inFlight = false;
     if (endedAt !== null) state.prevAt = endedAt;
   }
+  return states;
+}
 
+function claudeUsage(state: ClaudeState, now: number): UsageSnapshot {
   return {
     source: "claude-session",
     sourceAgeMs: Math.max(0, now - state.changeAt),
@@ -884,6 +898,19 @@ function claudeSnapshot(path: string, now: number): UsageSnapshot {
     cost: state.costUsd > 0 ? { value: state.costUsd, currency: "USD" } : null,
     timing: finalizeTiming(state.timing),
   };
+}
+
+export function claudeSnapshot(path: string, now: number, subagent = false): UsageSnapshot {
+  const states = readClaudeStates(path, now, subagent);
+  return claudeUsage(claudeState(states, "", now), now);
+}
+
+export function claudeInlineChildren(path: string, now: number): Map<string, UsageSnapshot> {
+  const children = new Map<string, UsageSnapshot>();
+  for (const [id, state] of readClaudeStates(path, now, false)) {
+    if (id) children.set(id, claudeUsage(state, now));
+  }
+  return children;
 }
 
 /* ────────────────────────────── codex ────────────────────────────── */
@@ -931,6 +958,10 @@ interface CodexTurn {
 }
 
 interface CodexState {
+  /** A spawned thread may start with a copy of the parent's transcript. */
+  ordinal: number;
+  historyStart: number;
+  children: Map<string, string>;
   last: StepMetrics | null;
   totals: TotalsMetrics | null;
   context: ContextMetrics | null;
@@ -1238,10 +1269,13 @@ function codexCloseTurn(state: CodexState, key: string | null, payload: Record<s
   state.openTurnId = null;
 }
 
-function codexSnapshot(path: string, now: number): UsageSnapshot {
+export function codexSnapshot(path: string, now: number): UsageSnapshot {
   let state = codexStates.get(path);
   if (!state) {
     state = {
+      ordinal: 0,
+      historyStart: 0,
+      children: new Map(),
       last: null,
       totals: null,
       context: null,
@@ -1262,7 +1296,12 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
   for (const raw of lines) {
     const line = raw as Record<string, unknown>;
     const payload = line.payload as Record<string, unknown> | undefined;
+    const ordinal = state.ordinal++;
     if (!payload) continue;
+    if (ordinal === 0 && line.type === "session_meta") {
+      state.historyStart = asNumber(payload.subagent_history_start_ordinal);
+    }
+    if (ordinal < state.historyStart) continue;
     const kind = typeof payload.type === "string" ? payload.type : "";
     const at = parseTime(line.timestamp);
     if (at !== null && at > state.lastEventAt) state.lastEventAt = at;
@@ -1311,9 +1350,12 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
     }
 
     if (kind === "item_completed") {
+      const item = payload.item as Record<string, unknown> | undefined;
+      if (item?.type === "SubAgentActivity" && item.kind === "started" && typeof item.agent_thread_id === "string") {
+        state.children.set(item.agent_thread_id, typeof item.agent_path === "string" ? item.agent_path : "");
+      }
       const window = codexItemWindow(payload);
       if (window) {
-        const item = payload.item as Record<string, unknown> | undefined;
         const type = typeof item?.type === "string" ? item.type : "";
         const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
         const turn = codexTurnFor(state, turnId);
@@ -1424,7 +1466,10 @@ function codexSnapshot(path: string, now: number): UsageSnapshot {
     sourceAgeMs: Math.max(0, now - state.changeAt),
     inFlight: state.openTurnId !== null,
     last: state.last,
-    totals: state.totals,
+    // Short-lived children can finish without a timed generation window.
+    totals: state.totals && !speeds.speed && state.order.length > 0
+      ? { ...state.totals, turns: state.order.length, steps: state.calls }
+      : state.totals,
     context: state.context,
     cost: null,
     timing: speeds.timing,
@@ -2307,6 +2352,23 @@ function cachedSessionFile(key: string, resolve: () => string | null): string | 
   return found;
 }
 
+export function claudeSessionPath(home: string, provider: string, sessionId: string): string | null {
+  return cachedSessionFile(`claude:${home}:${provider}:${sessionId}`, () =>
+    findSessionFile(claudeProjectRoots(home, provider), `${sessionId}.jsonl`),
+  );
+}
+
+export function codexSessionPath(home: string, provider: string, sessionId: string): string | null {
+  return cachedSessionFile(`codex:${home}:${provider}:${sessionId}`, () =>
+    findCodexFile(home, sessionId, provider),
+  );
+}
+
+export function codexChildThreads(path: string): ReadonlyMap<string, string> {
+  codexSnapshot(path, Date.now());
+  return codexStates.get(path)!.children;
+}
+
 function withContextFallback(snapshot: UsageSnapshot, input: CollectInput): UsageSnapshot {
   if (snapshot.context === null) {
     const used = optionalNumber(input.lastUsage?.contextWindowUsedTokens);
@@ -2349,15 +2411,11 @@ export function collectUsage(agentId: string, input: CollectInput): UsageSnapsho
     // still run the Claude Code binary; they may point CLAUDE_CONFIG_DIR at their
     // own home instead of ~/.claude.
     if (input.provider === "claude" || input.provider?.startsWith("claude-")) {
-      const path = cachedSessionFile(`claude:${input.provider}:${sessionId}`, () =>
-        findSessionFile(claudeProjectRoots(home, input.provider), `${sessionId}.jsonl`),
-      );
+      const path = claudeSessionPath(home, input.provider, sessionId);
       if (path) return withContextFallback(claudeSnapshot(path, now), input);
     }
     if (input.provider === "codex" || input.provider?.startsWith("codex-")) {
-      const path = cachedSessionFile(`codex:${input.provider}:${sessionId}`, () =>
-        findCodexFile(home, sessionId, input.provider),
-      );
+      const path = codexSessionPath(home, input.provider, sessionId);
       if (path) return withContextFallback(codexSnapshot(path, now), input);
     }
     // Grok is a configured ACP provider (`grok agent stdio`); its CLI keeps one
