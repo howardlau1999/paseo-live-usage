@@ -3,7 +3,7 @@ import { z } from "zod";
 
 const RateFields = {
   tokensPerSecond: z.number().nullable(),
-  /** OpenCode request throughput includes the wait for the first token. */
+  /** Request throughput includes the wait for the first token. */
   rateIncludesWait: z.boolean().optional(),
 };
 

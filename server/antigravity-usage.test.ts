@@ -441,6 +441,59 @@ test("解码窗口 < 250ms 的缓冲工具调用不虚抬会话/本轮解码速�
   }
 });
 
+test("agy 工具还在执行时就能识别集中返回，短接收窗口和没有计时的调用不会扭曲吞吐率", () => {
+  const f = newAgySession();
+  try {
+    const read = () => collectUsage("a-running-tool", {
+      provider: "antigravity", sessionId: f.conversationId, lastUsage: null, home: f.home,
+    });
+    const start = 1_760_000_000_000;
+    f.addStep(14, 3);
+    const untimed = f.addStep(15, 3);
+    f.addGen(genBlob({ output: 1_000, stepIndices: [untimed] }));
+    const planner = f.addStep(15, 3, stepMetaBlob({
+      createdAt: start, viewableAt: start + 9_760, finishedGeneratingAt: start + 10_000,
+    }));
+    const tool = f.addStep(132, 2, stepMetaBlob({
+      createdAt: start + 9_762, startedAt: start + 10_010, hasToolCall: true,
+    }));
+    f.addGen(genBlob({ output: 2_000, stepIndices: [planner, tool] }));
+
+    for (let i = 0; i < 2; i++) {
+      const s = read();
+      assert.equal(s?.inFlight, true);
+      assert.equal(s?.totals?.output, 3_000);
+      assert.equal(s?.speed?.samples, 1);
+      assert.equal(s?.speed?.toolMs, 0);
+      assert.equal(s?.speed?.latest?.decodeMs, 240);
+      assert.equal(s?.speed?.latest?.tokensPerSecond, 200);
+      assert.equal(s?.speed?.tokensPerSecond, 200);
+      assert.equal(s?.turnSpeed?.rateIncludesWait, true);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("agy 缺少用户消息时仍按执行 ID 归组", () => {
+  const f = newAgySession();
+  try {
+    for (const executionId of ["first", "second", "second"]) {
+      const step = f.addStep(15, 3);
+      f.addGen(genBlob({ executionId, stepIndices: [step], output: 100, ttftMs: 500, decodeMs: 1_000 }));
+    }
+    const s = collectUsage("a-no-prompt", {
+      provider: "antigravity-cli", sessionId: f.sessionId, lastUsage: null, home: f.home,
+    });
+    assert.equal(s?.totals?.turns, 2);
+    assert.equal(s?.turnSpeed?.samples, 2);
+    assert.equal(s?.turnSpeed?.tokensPerSecond, 100);
+    assert.equal(s?.speed?.rateIncludesWait, undefined);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("解码失败的行不楔死游标：后面的行照常累计", () => {
   const f = newAgySession();
   try {

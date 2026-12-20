@@ -32,6 +32,7 @@ Paseo 只把各 provider 的用量归一化了一部分：ACP provider（dsh、c
 | pi | `~/.pi/agent/sessions/*/*_<sid>.jsonl` + `~/.pi/agent/statusline-samples.jsonl` | 每次模型调用的 in/cache/out/reasoning；statusline 扩展逐调用写了 `ttftMs`/`decodeMs`/`out`，因而**与 dsh 同口径**；且带 provider 上报的 cost |
 | claude（含 `claude-*` 自定义 provider，如 claude-cpa） | `~/.claude/projects/*/<sid>.jsonl` | 轮数、步数、in / cache read / cache write / out / thinking。按消息 ID 去重。没有首 token 时间，只显示单次调用速度。花费取自 `cost-state.totalCostUSD` |
 | codex | `~/.codex/sessions` 和 `archived_sessions` 下的 `rollout-*<sid>.jsonl` | 用量、上下文窗口、思考和输出区间、工具阻塞时间、上下文压缩时间，以及按调用估算的首字均值 |
+| agy | `~/.gemini/antigravity-cli/conversations/<sessionId>.db` | 按用户消息分轮，从 `gen_metadata` 和 `steps` 读取用量、首字等待、生成和工具耗时。工具参数集中返回时显示含等待的请求吞吐率 |
 | devin | `~/.local/share/devin/cli/sessions.db` 的 `message_nodes` | 每次调用的 in/cache/out（Anthropic 口径）、`total_time_ms`、`ttft_ms`，**与 dsh 同口径**；工具 `chisel/tool_call_timing` 实测区间；devin 的 ACP 完全不上报用量，无花费/上下文字段 |
 | opencode | `~/.local/share/opencode/opencode.db` 的 `session_v2` / `session_message` / `session_part` | 精确 in / reasoning / out / cache read/write、花费；`time.{created,firstToken,streamed,completed}` 给出 TTFT 与 OpenCode 自己同口径的解码速度 `(output+reasoning) ÷ (streamed−firstToken)`；reasoning/tool part 时间给出思考与工具耗时 |
 | 其它（copilot/cursor/kimi…） | Paseo `agent.lastUsage` 兜底 | in/cache/out（若有）、命中率、上下文、花费；速度靠 1s 采样累计 output 求差 |
@@ -114,6 +115,14 @@ reasoning 记录的首→末，**不会被同一次调用里更晚的 `finish` �
 真实耗时），不做任何 token 估算。速度类数值一律等调用落盘后从会话文件读，所以面板里
 不会出现按字符数折算的 `≈ t/s`。
 
+### agy 的轮次和速度
+
+Orchestrator 和 Worker 在同一条用户消息内交接时，`execution_id` 可能改变。插件按用户消息（`step_type = 14`）分轮，缺少对应的用户消息时再按执行 ID 分组。
+
+工具创建时间与首个可见结果相差不足 250ms 时，插件将这次调用视为工具参数集中返回。此时接收窗口可能只覆盖响应的尾部，无法据此还原解码速度。
+
+「最近」显示该次调用的请求吞吐率。包含这类调用的本轮和会话也统一用输出 token 总数除以对应的请求总耗时，并标注「含等待」。只统计首字等待和生成时间齐全、两者之和达到 250ms 的调用，排除工具执行时间。没有这类调用的轮次仍显示解码速度。
+
 ### Codex 的首字均值
 
 Codex 的一轮对话可能包含多次模型调用。`task_complete.time_to_first_token_ms` 只对应本轮首次响应。
@@ -190,8 +199,7 @@ cd ~/code/paseo-live-usage && npm install   # 只有 devDependencies，用于 da
   插件没在跑的时候发生的 turn 看不到相位；pill 常驻保住了「上一轮」。中途挂载（错过
   `turn_started`）的轮次只有思考/输出相位可信，等待显示 `–`。会话级的耗时行来自文件，
   不受影响。
-- **「本轮输出」只有 dsh 有**（它的日志带 `turn` 号，能按轮求和）。pi / devin 的存储没有
-  轮号，速度行只有「总输出 / 首字均」；不拿单次调用的速率冒充一轮的速率。
+- **「本轮输出」依赖分轮信息**。dsh 提供 `turn` 号，agy 和 OpenCode 记录用户消息。pi / devin 的存储没有轮号，速度行只显示「总输出 / 首字均」。
 - pi 的 statusline 样本是逐版本演进的：老版本的行没有 `thinkMs` 字段，这类样本按
   **未知**处理（该会话显示「生成」而不是「思考 0.0s」）；只有真的写了数字 0 才算 0。
 - claude 的 assistant 消息按内容块分多行写（thinking/text/tool_use 各一行，同 `message.id`、同 usage），

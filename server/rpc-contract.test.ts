@@ -668,6 +668,79 @@ test("antigravity 的 TTFT、思考/输出拆分、工具耗时与命中率过�
   }
 });
 
+test("agy 同一条用户消息跨 Orchestrator 和 Worker，集中返回的工具参数按请求耗时计速", async () => {
+  const s = newAgySession();
+  try {
+    const read = () => roundTrip(s.home, "antigravity", s.conversationId);
+    const addStream = (executionId: string) => {
+      const planner = s.addStep(15, 3);
+      s.addGen(genBlob({
+        slug: "gemini-pro-orchestrator", executionId, stepIndices: [planner],
+        output: 400, ttftMs: 2_000, decodeMs: 4_000,
+      }));
+    };
+    s.addStep(14, 3);
+    addStream("plan");
+    const initial = await read();
+    assert.equal(initial.turnSpeed?.tokensPerSecond, 100);
+    assert.equal(initial.turnSpeed?.rateIncludesWait, undefined);
+
+    // 7,181 tokens arrive with the first tool. The 302 ms tail clears the
+    // usual 250 ms cutoff but does not measure generation of the arguments.
+    const start = T0 + 6_000;
+    const visible = start + 22_500;
+    const planner = s.addStep(15, 3, stepMetaBlob({
+      createdAt: start, viewableAt: visible, finishedGeneratingAt: visible + 302,
+    }));
+    const tool = s.addStep(132, 3, stepMetaBlob({
+      createdAt: visible + 1, startedAt: visible + 305, completedAt: visible + 5_305,
+      hasToolCall: true,
+    }));
+    s.addGen(genBlob({
+      slug: "gemini-flash-worker-agy", executionId: "worker", stepIndices: [planner, tool],
+      output: 7_181, ttftMs: 22_500, decodeMs: 302,
+    }));
+    const worker = await read();
+    assert.equal(worker.totals?.turns, 1);
+    assert.equal(worker.speed?.turns, 1);
+    assert.equal(worker.turnSpeed?.samples, 2);
+    assert.equal(worker.speed?.toolMs, 5_000);
+    assert.equal(worker.speed?.ttftMs, 24_500);
+    assert.equal(worker.speed?.decodeMs, 4_302);
+    assert.equal(worker.speed?.latest?.tokensPerSecond, 7_181 / 22.802);
+    assert.equal(worker.speed?.latest?.rateIncludesWait, true);
+    assert.equal(worker.last?.tokensPerSecond, worker.speed?.latest?.tokensPerSecond);
+    assert.equal(worker.last?.rateIncludesWait, true);
+    assert.equal(worker.turnSpeed?.tokensPerSecond, 7_581 / 28.802);
+    assert.equal(worker.turnSpeed?.rateIncludesWait, true);
+    assert.equal(worker.speed?.tokensPerSecond, 7_581 / 28.802);
+    assert.equal(worker.speed?.rateIncludesWait, true);
+    assert.match(pillLabel(worker), /^1 轮 2 步 · 263 t\/s（含等待）/);
+
+    // Handing control back creates a third execution, still in turn one.
+    addStream("resume");
+    const resumed = await read();
+    assert.equal(resumed.speed?.turns, 1);
+    assert.equal(resumed.turnSpeed?.tokensPerSecond, 7_981 / 34.802);
+    assert.equal(resumed.speed?.latest?.tokensPerSecond, 100);
+    assert.equal(resumed.last?.rateIncludesWait, undefined);
+
+    // A new prompt starts a fresh turn even with a reused execution ID.
+    s.addStep(14, 3);
+    addStream("resume");
+    const next = await read();
+    assert.equal(next.totals?.turns, 2);
+    assert.equal(next.last?.turn, 2);
+    assert.equal(next.turnSpeed?.tokensPerSecond, 100);
+    assert.equal(next.turnSpeed?.rateIncludesWait, undefined);
+    assert.equal(next.speed?.tokensPerSecond, 8_381 / 40.802);
+    assert.equal(next.speed?.rateIncludesWait, true);
+    assert.match(pillLabel(next), /^2 轮 4 步 · 100 t\/s ·/);
+  } finally {
+    s.cleanup();
+  }
+});
+
 test("agy 子代理按父会话 ID 关联，缺失的子库不能误读最近活跃的会话", async () => {
   const s = newAgySession();
   try {

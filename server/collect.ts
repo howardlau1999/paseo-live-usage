@@ -42,7 +42,7 @@ export type UsageSource =
 
 export interface RateMetrics {
   tokensPerSecond: number | null;
-  /** OpenCode uses request throughput when no reliable stream window exists. */
+  /** Request throughput including the wait for the first token. */
   rateIncludesWait?: boolean;
 }
 
@@ -1974,11 +1974,7 @@ function agySnapshot(agentId: string, sessionId: string, home: string, now: numb
   const cacheWrite = gen.cacheWriteTokens;
   const output = gen.outputTokens;
   const window = agyContextWindow(gen);
-  const tps =
-    raw.lastTokensPerSecond ??
-    raw.turnSpeed?.tokensPerSecond ??
-    raw.speed?.tokensPerSecond ??
-    liveSpeed(agentId, raw.output, now);
+  const rate = [raw.lastRate, raw.turnSpeed, raw.speed].find((r) => r?.tokensPerSecond != null);
   return {
     source: "agy-db",
     sourceAgeMs: raw.sourceAgeMs,
@@ -1992,7 +1988,8 @@ function agySnapshot(agentId: string, sessionId: string, home: string, now: numb
       cacheRead,
       cacheWrite,
       stepMs: raw.lastStepMs,
-      tokensPerSecond: tps,
+      tokensPerSecond: rate?.tokensPerSecond ?? liveSpeed(agentId, raw.output, now),
+      rateIncludesWait: rate?.rateIncludesWait,
       hitPct: hitRate(input, cacheRead, cacheWrite),
       endedAt: raw.lastEndedAt ?? raw.endedAt,
     },

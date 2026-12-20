@@ -22,7 +22,7 @@
  *     - field 17 → `retry_infos` {2 → `ModelUsageStats`} fallback when field 4 absent/empty
  *     - field 19 → `response_model` slug, field 21 → `model_display_name`
  *   - field 2 (`step_indices`: `repeated uint32`, first index is the `step_type = 15` step)
- *   - field 4 (`execution_id`: turn identifier shared by all steps in the same turn)
+ *   - field 4 (`execution_id`: may change on a model handoff within a user turn)
  *
  * And `steps` carries per-step timestamps and durations:
  *   - `step_type = 14`: user prompt (one per turn)
@@ -38,6 +38,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { RateMetrics } from "./collect.ts";
 
 const SQLITE3_CLI = "/usr/bin/sqlite3";
 const MIN_SAMPLE_MS = 250;
@@ -208,7 +209,7 @@ export interface AgyGeneration {
   decodeMs: number | null;
   /** Associated `steps.idx` list (`CortexStepGeneratorMetadata.step_indices`, field 2). */
   stepIndices: number[];
-  /** Turn identifier (`CortexStepGeneratorMetadata.execution_id`, field 4). */
+  /** Execution identifier, used to group calls when user prompts are unavailable. */
   executionId: string | null;
 }
 
@@ -645,8 +646,39 @@ function unionMs(intervals: ReadonlyArray<[number, number]>): number {
   return total + (end - start);
 }
 
-function rate(output: number, decodeMs: number | null): number | null {
-  return decodeMs !== null && decodeMs >= MIN_SAMPLE_MS ? output / (decodeMs / 1000) : null;
+function rate(output: number, ms: number | null, includesWait = false): RateMetrics {
+  if (ms === null || ms < MIN_SAMPLE_MS) return { tokensPerSecond: null };
+  return {
+    tokensPerSecond: output / (ms / 1000),
+    ...(includesWait ? { rateIncludesWait: true } : {}),
+  };
+}
+
+/** Use one denominator for the entire turn/session if any tool arrived buffered. */
+class AgyRates {
+  private streamOutput = 0;
+  private streamMs = 0;
+  private requestOutput = 0;
+  private requestMs = 0;
+  private includesWait = false;
+
+  add(call: AgyLatestCall): void {
+    const modelMs = call.ttftMs + call.decodeMs;
+    if (modelMs < MIN_SAMPLE_MS) return;
+    this.requestOutput += call.output;
+    this.requestMs += modelMs;
+    if (call.rateIncludesWait) this.includesWait = true;
+    if (call.decodeMs >= MIN_SAMPLE_MS) {
+      this.streamOutput += call.output;
+      this.streamMs += call.decodeMs;
+    }
+  }
+
+  result(): RateMetrics {
+    return this.includesWait
+      ? rate(this.requestOutput, this.requestMs, true)
+      : rate(this.streamOutput, this.streamMs);
+  }
 }
 
 /* ── accumulated state per conversation ───────────────────────────── */
@@ -661,28 +693,26 @@ interface Step15Info {
   executionId: string | null;
 }
 
-export interface AgyLatestCall {
+export interface AgyLatestCall extends RateMetrics {
   ttftMs: number;
   decodeMs: number;
   output: number;
-  tokensPerSecond: number | null;
   at: number | null;
   thinkMs: number | null;
 }
 
-export interface AgyTurnSpeed {
+export interface AgyTurnSpeed extends RateMetrics {
   turn: number | null;
   output: number;
   modelMs: number;
   ttftMs: number;
   decodeMs: number;
   samples: number;
-  tokensPerSecond: number | null;
   thinkMs: number | null;
   outMs: number | null;
 }
 
-export interface AgySpeed {
+export interface AgySpeed extends RateMetrics {
   turns: number;
   steps: number;
   output: number;
@@ -692,7 +722,6 @@ export interface AgySpeed {
   samples: number;
   toolMs: number;
   ttftAvgMs: number | null;
-  tokensPerSecond: number | null;
   thinkMs: number | null;
   outMs: number | null;
   latest: AgyLatestCall | null;
@@ -713,6 +742,7 @@ interface AgyAccum {
   turnCounter: number;
   inFlight: boolean;
   step15: Map<number, Step15Info>;
+  toolCreatedAt: Map<number, number>;
   toolIntervals: Array<[number, number]>;
   gens: AgyGeneration[];
   input: number;
@@ -743,7 +773,7 @@ export interface AgyUsage {
   lastTurn: number | null;
   lastStep: number | null;
   lastStepMs: number | null;
-  lastTokensPerSecond: number | null;
+  lastRate: RateMetrics;
   lastEndedAt: number | null;
   turnSpeed: AgyTurnSpeed | null;
   speed: AgySpeed | null;
@@ -780,6 +810,7 @@ export function readAgyUsage(
       turnCounter: 0,
       inFlight: false,
       step15: new Map(),
+      toolCreatedAt: new Map(),
       toolIntervals: [],
       gens: [],
       input: 0,
@@ -810,8 +841,10 @@ export function readAgyUsage(
       stepInFlight = true;
       canAdvanceStepCursor = false;
     }
-    if (!running && !acc.settledSteps.has(row.idx)) {
-      acc.settledSteps.add(row.idx);
+    // Tool creation is already observable while execution is still in flight.
+    const needToolStart = row.stepType === 132 && !acc.toolCreatedAt.has(row.idx);
+    if ((!running || needToolStart) && !acc.settledSteps.has(row.idx)) {
+      if (!running) acc.settledSteps.add(row.idx);
       let meta: StepMetaDecoded | null = null;
       if (row.metaHex) {
         try {
@@ -839,9 +872,10 @@ export function readAgyUsage(
           executionId: meta?.executionId ?? null,
         });
       } else if (row.stepType === 132 || meta?.hasToolCall) {
+        if (meta?.createdAt != null) acc.toolCreatedAt.set(row.idx, meta.createdAt);
         const start = meta?.startedAt ?? meta?.finishedGeneratingAt ?? meta?.createdAt ?? null;
         const end = meta?.completedAt ?? null;
-        if (start !== null && end !== null && end > start) {
+        if (!running && start !== null && end !== null && end > start) {
           acc.toolIntervals.push([start, end]);
         }
       }
@@ -910,14 +944,13 @@ export function readAgyUsage(
   }
 
   // 3. Join `acc.gens` with `acc.step15` to compute per-call, per-turn, and session speed/timing.
-  const turnOrder: string[] = [];
+  const sessionRates = new AgyRates();
   const turnGroups = new Map<
     string,
     {
       turn: number | null;
       output: number;
-      rateOutput: number;
-      rateDecodeMs: number;
+      rates: AgyRates;
       ttftMs: number;
       decodeMs: number;
       samples: number;
@@ -929,7 +962,7 @@ export function readAgyUsage(
   let latestSample: AgyLatestCall | null = null;
   let lastTurn: number | null = null;
   let lastStepMs: number | null = null;
-  let lastDecodeMs: number | null = null;
+  let lastRate: RateMetrics = { tokensPerSecond: null };
   let lastEndedAt: number | null = null;
 
   for (let i = 0; i < acc.gens.length; i += 1) {
@@ -977,22 +1010,23 @@ export function readAgyUsage(
       callThinkMs = Math.max(0, Math.min(decodeMs, step.thinkingDurationMs - ttftMs));
     }
 
-    const turnNum = step?.turn ?? null;
+    // Orchestrator -> Worker -> Orchestrator can span three execution IDs
+    // without another user prompt. Prefer the prompt that owns this step.
+    const turnNum = step?.turn ?? (turns === 1 ? 1 : null);
     const execId = gen.executionId ?? step?.executionId ?? null;
     const groupKey =
-      execId !== null
-        ? `exec:${execId}`
-        : turnNum !== null
-          ? `turn:${turnNum}`
+      turnNum !== null
+        ? `turn:${turnNum}`
+        : execId !== null
+          ? `exec:${execId}`
           : `call:${gen.idx}`;
 
     let group = turnGroups.get(groupKey);
     if (!group) {
       group = {
-        turn: turnNum ?? turnOrder.length + 1,
+        turn: turnNum ?? turnGroups.size + 1,
         output: 0,
-        rateOutput: 0,
-        rateDecodeMs: 0,
+        rates: new AgyRates(),
         ttftMs: 0,
         decodeMs: 0,
         samples: 0,
@@ -1000,17 +1034,28 @@ export function readAgyUsage(
         thinkSamples: 0,
       };
       turnGroups.set(groupKey, group);
-      turnOrder.push(groupKey);
     }
     group.output += gen.outputTokens;
+
+    // agy can deliver all tool arguments in the first visible chunk. Then
+    // streaming_duration only measures the tail, which can itself exceed 250 ms.
+    const firstTokenAt =
+      step?.viewableAt ??
+      (step?.createdAt != null && ttftMs !== null ? step.createdAt + ttftMs : null);
+    const buffered =
+      ttftMs !== null && ttftMs > 0 && firstTokenAt !== null &&
+      gen.stepIndices.some((idx) => {
+        const createdAt = acc.toolCreatedAt.get(idx);
+        return createdAt !== undefined && Math.abs(createdAt - firstTokenAt) < MIN_SAMPLE_MS;
+      });
+    const callRate =
+      buffered || decodeMs === null
+        ? rate(gen.outputTokens, stepMs, true)
+        : rate(gen.outputTokens, decodeMs);
     if (ttftMs !== null && decodeMs !== null) {
       group.ttftMs += ttftMs;
       group.decodeMs += decodeMs;
       group.samples += 1;
-      if (decodeMs >= MIN_SAMPLE_MS) {
-        group.rateOutput += gen.outputTokens;
-        group.rateDecodeMs += decodeMs;
-      }
       if (callThinkMs !== null) {
         group.thinkMs += callThinkMs;
         group.thinkSamples += 1;
@@ -1019,16 +1064,18 @@ export function readAgyUsage(
         ttftMs,
         decodeMs,
         output: gen.outputTokens,
-        tokensPerSecond: rate(gen.outputTokens, decodeMs),
+        ...callRate,
         at: endedAt ?? mtime,
         thinkMs: callThinkMs,
       };
+      group.rates.add(latestSample);
+      sessionRates.add(latestSample);
     }
 
     if (i === acc.gens.length - 1) {
       lastTurn = group.turn;
       lastStepMs = stepMs;
-      lastDecodeMs = decodeMs;
+      lastRate = callRate;
       lastEndedAt = endedAt;
     }
   }
@@ -1037,42 +1084,27 @@ export function readAgyUsage(
   let turnSpeed: AgyTurnSpeed | null = null;
   let speed: AgySpeed | null = null;
 
-  const builtTurns = turnOrder
-    .map((k) => turnGroups.get(k)!)
+  const turnCount = turns || turnGroups.size;
+  const builtTurns = [...turnGroups.values()]
     .filter((g) => g.samples > 0)
     .map((g) => {
       const thinkMs = g.thinkSamples > 0 ? g.thinkMs : null;
       return {
         turn: g.turn,
         output: g.output,
-        rateOutput: g.rateOutput,
-        rateDecodeMs: g.rateDecodeMs,
         modelMs: g.ttftMs + g.decodeMs,
         ttftMs: g.ttftMs,
         decodeMs: g.decodeMs,
         samples: g.samples,
-        tokensPerSecond: rate(g.rateOutput, g.rateDecodeMs),
+        ...g.rates.result(),
         thinkMs,
         outMs: thinkMs === null ? null : Math.max(0, g.decodeMs - thinkMs),
       };
     });
 
   if (builtTurns.length > 0) {
-    const lastBuilt = builtTurns[builtTurns.length - 1];
-    turnSpeed = {
-      turn: lastBuilt.turn,
-      output: lastBuilt.output,
-      modelMs: lastBuilt.modelMs,
-      ttftMs: lastBuilt.ttftMs,
-      decodeMs: lastBuilt.decodeMs,
-      samples: lastBuilt.samples,
-      tokensPerSecond: lastBuilt.tokensPerSecond,
-      thinkMs: lastBuilt.thinkMs,
-      outMs: lastBuilt.outMs,
-    };
+    turnSpeed = builtTurns[builtTurns.length - 1];
     let totalOutput = 0;
-    let totalRateOutput = 0;
-    let totalRateDecodeMs = 0;
     let totalModelMs = 0;
     let totalTtftMs = 0;
     let totalDecodeMs = 0;
@@ -1081,8 +1113,6 @@ export function readAgyUsage(
     let totalThinkMs = 0;
     for (const t of builtTurns) {
       totalOutput += t.output;
-      totalRateOutput += t.rateOutput;
-      totalRateDecodeMs += t.rateDecodeMs;
       totalModelMs += t.modelMs;
       totalTtftMs += t.ttftMs;
       totalDecodeMs += t.decodeMs;
@@ -1094,7 +1124,7 @@ export function readAgyUsage(
     }
     const sessionThinkMs = thinkTurns > 0 ? totalThinkMs : null;
     speed = {
-      turns: Math.max(turns, turnOrder.length),
+      turns: turnCount,
       steps: acc.calls,
       output: totalOutput,
       modelMs: totalModelMs,
@@ -1103,7 +1133,7 @@ export function readAgyUsage(
       samples: totalSamples,
       toolMs,
       ttftAvgMs: totalSamples > 0 ? totalTtftMs / totalSamples : null,
-      tokensPerSecond: rate(totalRateOutput, totalRateDecodeMs),
+      ...sessionRates.result(),
       thinkMs: sessionThinkMs,
       outMs: sessionThinkMs === null ? null : Math.max(0, totalDecodeMs - sessionThinkMs),
       latest: latestSample,
@@ -1128,13 +1158,13 @@ export function readAgyUsage(
     output: acc.output,
     reasoning: acc.reasoning,
     calls: acc.calls,
-    turns: Math.max(turns, turnOrder.length),
+    turns: turnCount,
     inFlight: acc.inFlight,
     last: acc.last,
     lastTurn,
     lastStep: acc.calls,
     lastStepMs,
-    lastTokensPerSecond: rate(acc.last.outputTokens, lastDecodeMs ?? lastStepMs),
+    lastRate,
     lastEndedAt: lastEndedAt ?? mtime,
     turnSpeed,
     speed,
