@@ -9,8 +9,8 @@ const PILL_STYLE_ID = "live-usage-wide-composer-pill";
 // ("实时用量"); also keep the legacy ComposerPill testID selector. Web/Electron
 // only — native hosts ignore the style tag.
 const PILL_CSS = [
-  '[aria-label="实时用量"] { max-width: min(85vw, 520px) !important; }',
-  '[data-testid^="plugin-composer-pill-live-usage-"] { max-width: min(85vw, 520px) !important; }',
+  '[aria-label="实时用量"] { max-width: min(90vw, 520px) !important; }',
+  '[data-testid^="plugin-composer-pill-live-usage-"] { max-width: min(90vw, 520px) !important; }',
 ].join("\n");
 
 interface StyleElement {

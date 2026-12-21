@@ -663,7 +663,7 @@ test("antigravity 的胶囊同时显示流式和含等待速度，两者均排�
     assert.equal(parsed.speed?.requestTokensPerSecond, 300 / 5.2);
     assert.equal(parsed.speed?.latest?.ttftMs, 3_200);
     assert.equal(parsed.totals?.hitPct, 90);
-    assert.equal(pillLabel(parsed), "1 轮 1 步 · 流式 150 · 含等待 57.7 t/s · 50k tok · 命中 90% · 5% ctx");
+    assert.equal(pillLabel(parsed), "1 轮 1 步 · 流式 150 t/s · 含等待 57.7 t/s · 50k tok · 命中 90% · 5% ctx");
   } finally {
     s.cleanup();
   }
@@ -717,7 +717,7 @@ test("agy 模型交接保留同一轮，工具创建时间不改变单次、本�
     assert.equal(worker.turnSpeed?.requestTokensPerSecond, 7_581 / 28.802);
     assert.equal(worker.speed?.tokensPerSecond, 7_581 / 4.302);
     assert.equal(worker.speed?.requestTokensPerSecond, 7_581 / 28.802);
-    assert.match(pillLabel(worker), /^1 轮 2 步 · 流式 1\.8k · 含等待 263 t\/s/);
+    assert.match(pillLabel(worker), /^1 轮 2 步 · 流式 1\.8k t\/s · 含等待 263 t\/s/);
 
     // Handing control back creates a third execution, still in turn one.
     addStream("resume");
@@ -738,7 +738,7 @@ test("agy 模型交接保留同一轮，工具创建时间不改变单次、本�
     assert.equal(next.turnSpeed?.rateIncludesWait, undefined);
     assert.equal(next.speed?.tokensPerSecond, 8_381 / 12.302);
     assert.equal(next.speed?.requestTokensPerSecond, 8_381 / 40.802);
-    assert.match(pillLabel(next), /^2 轮 4 步 · 流式 100 · 含等待 66\.7 t\/s ·/);
+    assert.match(pillLabel(next), /^2 轮 4 步 · 流式 100 t\/s · 含等待 66\.7 t\/s ·/);
   } finally {
     s.cleanup();
   }
@@ -767,7 +767,7 @@ test("agy 子代理按父会话 ID 关联，缺失的子库不能误读最近活
     assert.equal(entries.length, 2);
     assert.equal(entries[0].usage, null);
     assert.equal(entries[1].usage?.totals?.output, 60);
-    assert.match(pillLabel(entries[1].usage!), /1 轮 1 步 · 流式 120 · 含等待 60\.0 t\/s · 380 tok/);
+    assert.match(pillLabel(entries[1].usage!), /1 轮 1 步 · 流式 120 t\/s · 含等待 60\.0 t\/s · 380 tok/);
   } finally {
     s.cleanup();
   }
