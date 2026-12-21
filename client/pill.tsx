@@ -166,10 +166,16 @@ function Details({
     const rates: string[] = [];
     const turnRate = fmtRate(data.turnSpeed);
     const sessionRate = fmtRate(speed);
-    if (turnRate) rates.push(`本轮输出 ${turnRate}`);
-    if (sessionRate) rates.push(`总输出 ${sessionRate}`);
+    const dualRates = speed.requestTokensPerSecond !== undefined;
+    if (dualRates) {
+      if (turnRate) rows.push({ label: "本轮速度", value: turnRate });
+      if (sessionRate) rates.push(sessionRate);
+    } else {
+      if (turnRate) rates.push(`本轮输出 ${turnRate}`);
+      if (sessionRate) rates.push(`总输出 ${sessionRate}`);
+    }
     if (speed.ttftAvgMs != null) rates.push(`首字均 ${waitPrefix}${fmtSec(speed.ttftAvgMs)}`);
-    if (rates.length > 0) rows.push({ label: "速度", value: rates.join(" · ") });
+    if (rates.length > 0) rows.push({ label: dualRates ? "会话速度" : "速度", value: rates.join(" · ") });
   } else if (fileRate !== null) {
     rows.push({ label: "速度", value: fileRate });
   }

@@ -1,4 +1,4 @@
-import type { LiveUsageResult, LiveUsageSupported, LiveUsageTotals, SubagentUsage } from "../shared/rpc.ts";
+import type { LiveUsageResult, LiveUsageStep, LiveUsageSupported, LiveUsageTotals, SubagentUsage } from "../shared/rpc.ts";
 
 export function fmtTokens(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
@@ -63,11 +63,23 @@ export function fmtTps(value: number): string {
 }
 
 export function fmtRate(
-  rate: { tokensPerSecond: number | null; rateIncludesWait?: boolean } | null | undefined,
+  rate: Pick<LiveUsageStep, "tokensPerSecond" | "requestTokensPerSecond" | "rateIncludesWait"> | null | undefined,
+  compact = false,
 ): string | null {
-  const tps = rate?.tokensPerSecond;
-  if (tps == null || tps <= 0 || !Number.isFinite(tps)) return null;
-  return `${fmtTps(tps)} t/s${rate?.rateIncludesWait ? "（含等待）" : ""}`;
+  if (!rate) return null;
+  const { tokensPerSecond: tps, requestTokensPerSecond: request } = rate;
+  const primary = tps != null && tps > 0 && Number.isFinite(tps) ? fmtTps(tps) : null;
+  if (request === undefined) {
+    return primary && `${primary} t/s${rate.rateIncludesWait ? "（含等待）" : ""}`;
+  }
+  // Keep both numbers from the same call, turn or session, even when one is missing.
+  const parts: string[] = [];
+  if (primary) parts.push(`流式 ${primary}`);
+  if (request != null && request > 0 && Number.isFinite(request)) {
+    parts.push(`含等待 ${fmtTps(request)}`);
+  }
+  if (!parts.length) return null;
+  return compact ? `${parts.join(" · ")} t/s` : parts.map(part => `${part} t/s`).join(" · ");
 }
 
 /**
@@ -112,8 +124,13 @@ export function pillLabel(data: LiveUsageResult | undefined): string {
   }
 
   // Only measured rates ever reach the label.
-  const rate = fmtRate(data.turnSpeed) ?? fmtRate(speed?.latest) ?? fmtRate(speed) ?? fmtRate(last);
-  if (rate) parts.push(rate);
+  for (const candidate of [data.turnSpeed, speed?.latest, speed, last]) {
+    const rate = fmtRate(candidate, true);
+    if (rate) {
+      parts.push(rate);
+      break;
+    }
+  }
 
   const tokens = tokenUsageLabel(data);
   if (tokens) parts.push(tokens);

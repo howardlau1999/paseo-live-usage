@@ -646,38 +646,33 @@ function unionMs(intervals: ReadonlyArray<[number, number]>): number {
   return total + (end - start);
 }
 
-function rate(output: number, ms: number | null, includesWait = false): RateMetrics {
-  if (ms === null || ms < MIN_SAMPLE_MS) return { tokensPerSecond: null };
-  return {
-    tokensPerSecond: output / (ms / 1000),
-    ...(includesWait ? { rateIncludesWait: true } : {}),
-  };
+function rate(output: number, ms: number | null): number | null {
+  return ms !== null && ms >= MIN_SAMPLE_MS ? output / (ms / 1000) : null;
 }
 
-/** Use one denominator for the entire turn/session if any tool arrived buffered. */
+/** A short stream can still have a measurable request. Keep each sample set paired. */
 class AgyRates {
   private streamOutput = 0;
   private streamMs = 0;
   private requestOutput = 0;
   private requestMs = 0;
-  private includesWait = false;
 
   add(call: AgyLatestCall): void {
-    const modelMs = call.ttftMs + call.decodeMs;
-    if (modelMs < MIN_SAMPLE_MS) return;
-    this.requestOutput += call.output;
-    this.requestMs += modelMs;
-    if (call.rateIncludesWait) this.includesWait = true;
-    if (call.decodeMs >= MIN_SAMPLE_MS) {
+    if (call.requestTokensPerSecond != null) {
+      this.requestOutput += call.output;
+      this.requestMs += call.ttftMs + call.decodeMs;
+    }
+    if (call.tokensPerSecond !== null) {
       this.streamOutput += call.output;
       this.streamMs += call.decodeMs;
     }
   }
 
   result(): RateMetrics {
-    return this.includesWait
-      ? rate(this.requestOutput, this.requestMs, true)
-      : rate(this.streamOutput, this.streamMs);
+    return {
+      tokensPerSecond: rate(this.streamOutput, this.streamMs),
+      requestTokensPerSecond: rate(this.requestOutput, this.requestMs),
+    };
   }
 }
 
@@ -742,7 +737,6 @@ interface AgyAccum {
   turnCounter: number;
   inFlight: boolean;
   step15: Map<number, Step15Info>;
-  toolCreatedAt: Map<number, number>;
   toolIntervals: Array<[number, number]>;
   gens: AgyGeneration[];
   input: number;
@@ -810,7 +804,6 @@ export function readAgyUsage(
       turnCounter: 0,
       inFlight: false,
       step15: new Map(),
-      toolCreatedAt: new Map(),
       toolIntervals: [],
       gens: [],
       input: 0,
@@ -841,10 +834,8 @@ export function readAgyUsage(
       stepInFlight = true;
       canAdvanceStepCursor = false;
     }
-    // Tool creation is already observable while execution is still in flight.
-    const needToolStart = row.stepType === 132 && !acc.toolCreatedAt.has(row.idx);
-    if ((!running || needToolStart) && !acc.settledSteps.has(row.idx)) {
-      if (!running) acc.settledSteps.add(row.idx);
+    if (!running && !acc.settledSteps.has(row.idx)) {
+      acc.settledSteps.add(row.idx);
       let meta: StepMetaDecoded | null = null;
       if (row.metaHex) {
         try {
@@ -872,10 +863,9 @@ export function readAgyUsage(
           executionId: meta?.executionId ?? null,
         });
       } else if (row.stepType === 132 || meta?.hasToolCall) {
-        if (meta?.createdAt != null) acc.toolCreatedAt.set(row.idx, meta.createdAt);
         const start = meta?.startedAt ?? meta?.finishedGeneratingAt ?? meta?.createdAt ?? null;
         const end = meta?.completedAt ?? null;
-        if (!running && start !== null && end !== null && end > start) {
+        if (start !== null && end !== null && end > start) {
           acc.toolIntervals.push([start, end]);
         }
       }
@@ -1037,21 +1027,11 @@ export function readAgyUsage(
     }
     group.output += gen.outputTokens;
 
-    // agy can deliver all tool arguments in the first visible chunk. Then
-    // streaming_duration only measures the tail, which can itself exceed 250 ms.
-    const firstTokenAt =
-      step?.viewableAt ??
-      (step?.createdAt != null && ttftMs !== null ? step.createdAt + ttftMs : null);
-    const buffered =
-      ttftMs !== null && ttftMs > 0 && firstTokenAt !== null &&
-      gen.stepIndices.some((idx) => {
-        const createdAt = acc.toolCreatedAt.get(idx);
-        return createdAt !== undefined && Math.abs(createdAt - firstTokenAt) < MIN_SAMPLE_MS;
-      });
-    const callRate =
-      buffered || decodeMs === null
-        ? rate(gen.outputTokens, stepMs, true)
-        : rate(gen.outputTokens, decodeMs);
+    // Tool creation time alone cannot tell us how much generation preceded the first chunk.
+    const callRate = {
+      tokensPerSecond: rate(gen.outputTokens, decodeMs),
+      requestTokensPerSecond: rate(gen.outputTokens, stepMs),
+    };
     if (ttftMs !== null && decodeMs !== null) {
       group.ttftMs += ttftMs;
       group.decodeMs += decodeMs;

@@ -32,7 +32,7 @@ Paseo 只把各 provider 的用量归一化了一部分：ACP provider（dsh、c
 | pi | `~/.pi/agent/sessions/*/*_<sid>.jsonl` + `~/.pi/agent/statusline-samples.jsonl` | 每次模型调用的 in/cache/out/reasoning；statusline 扩展逐调用写了 `ttftMs`/`decodeMs`/`out`，因而**与 dsh 同口径**；且带 provider 上报的 cost |
 | claude（含 `claude-*` 自定义 provider，如 claude-cpa） | `~/.claude/projects/*/<sid>.jsonl` | 轮数、步数、in / cache read / cache write / out / thinking。按消息 ID 去重。没有首 token 时间，只显示单次调用速度。花费取自 `cost-state.totalCostUSD` |
 | codex | `~/.codex/sessions` 和 `archived_sessions` 下的 `rollout-*<sid>.jsonl` | 用量、上下文窗口、思考和输出区间、工具阻塞时间、上下文压缩时间，以及按调用估算的首字均值 |
-| agy | `~/.gemini/antigravity-cli/conversations/<sessionId>.db` | 按用户消息分轮，从 `gen_metadata` 和 `steps` 读取用量、首字等待、生成和工具耗时。工具参数集中返回时显示含等待的请求吞吐率 |
+| agy | `~/.gemini/antigravity-cli/conversations/<sessionId>.db` | 按用户消息分轮，从 `gen_metadata` 和 `steps` 读取用量、首字等待、生成和工具耗时。并排显示流式速度和含等待的请求吞吐率 |
 | devin | `~/.local/share/devin/cli/sessions.db` 的 `message_nodes` | 每次调用的 in/cache/out（Anthropic 口径）、`total_time_ms`、`ttft_ms`，**与 dsh 同口径**；工具 `chisel/tool_call_timing` 实测区间；devin 的 ACP 完全不上报用量，无花费/上下文字段 |
 | opencode | `~/.local/share/opencode/opencode.db` 的 `session_v2` / `session_message` / `session_part` | 精确 in / reasoning / out / cache read/write、花费；`time.{created,firstToken,streamed,completed}` 给出 TTFT 与 OpenCode 自己同口径的解码速度 `(output+reasoning) ÷ (streamed−firstToken)`；reasoning/tool part 时间给出思考与工具耗时 |
 | 其它（copilot/cursor/kimi…） | Paseo `agent.lastUsage` 兜底 | in/cache/out（若有）、命中率、上下文、花费；速度靠 1s 采样累计 output 求差 |
@@ -119,9 +119,12 @@ reasoning 记录的首→末，**不会被同一次调用里更晚的 `finish` �
 
 Orchestrator 和 Worker 在同一条用户消息内交接时，`execution_id` 可能改变。插件按用户消息（`step_type = 14`）分轮，缺少对应的用户消息时再按执行 ID 分组。
 
-工具创建时间与首个可见结果相差不足 250ms 时，插件将这次调用视为工具参数集中返回。此时接收窗口可能只覆盖响应的尾部，无法据此还原解码速度。
+胶囊优先显示本轮速度，例如 `流式 150 · 含等待 57.7 t/s`。详情分别展示最近一次有计时的调用、本轮和整个会话。
 
-「最近」显示该次调用的请求吞吐率。包含这类调用的本轮和会话也统一用输出 token 总数除以对应的请求总耗时，并标注「含等待」。只统计首字等待和生成时间齐全、两者之和达到 250ms 的调用，排除工具执行时间。没有这类调用的轮次仍显示解码速度。
+- **流式**用输出 token 数除以 `streaming_duration`。工具参数集中返回时，流式时间可能只覆盖响应尾部，读数可能偏高。
+- **含等待**用输出 token 数除以 `time_to_first_token + streaming_duration`。
+
+两者都计入思考 token，排除工具执行时间。优先使用 agy 的原始计时，缺失时尝试用步骤时间戳补齐。本轮和会话只汇总首字等待和流式时长齐全的调用。每个口径分别筛选对应时长达到 250ms 的调用，用这些调用的总输出除以总时长。没有有效样本的速度会隐藏。
 
 ### Codex 的首字均值
 

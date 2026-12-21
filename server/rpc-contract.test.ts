@@ -604,7 +604,7 @@ test("grok 的相位拆分、命中率与真实花费过真实 schema", async ()
   }
 });
 
-test("antigravity 的 TTFT、思考/输出拆分、工具耗时与命中率过真实 schema，且胶囊显示首字延迟", async () => {
+test("antigravity 的胶囊同时显示流式和含等待速度，两者均排除工具执行时间", async () => {
   const s = newAgySession();
   try {
     s.addStep(14, 3);
@@ -660,15 +660,16 @@ test("antigravity 的 TTFT、思考/输出拆分、工具耗时与命中率过�
     );
     assert.equal(parsed.speed?.toolMs, 1_000);
     assert.equal(parsed.speed?.tokensPerSecond, 150);
+    assert.equal(parsed.speed?.requestTokensPerSecond, 300 / 5.2);
     assert.equal(parsed.speed?.latest?.ttftMs, 3_200);
     assert.equal(parsed.totals?.hitPct, 90);
-    assert.equal(pillLabel(parsed), "1 轮 1 步 · 150 t/s · 50k tok · 命中 90% · 5% ctx");
+    assert.equal(pillLabel(parsed), "1 轮 1 步 · 流式 150 · 含等待 57.7 t/s · 50k tok · 命中 90% · 5% ctx");
   } finally {
     s.cleanup();
   }
 });
 
-test("agy 同一条用户消息跨 Orchestrator 和 Worker，集中返回的工具参数按请求耗时计速", async () => {
+test("agy 模型交接保留同一轮，工具创建时间不改变单次、本轮或会话的测速口径", async () => {
   const s = newAgySession();
   try {
     const read = () => roundTrip(s.home, "antigravity", s.conversationId);
@@ -683,10 +684,11 @@ test("agy 同一条用户消息跨 Orchestrator 和 Worker，集中返回的工�
     addStream("plan");
     const initial = await read();
     assert.equal(initial.turnSpeed?.tokensPerSecond, 100);
+    assert.equal(initial.turnSpeed?.requestTokensPerSecond, 400 / 6);
     assert.equal(initial.turnSpeed?.rateIncludesWait, undefined);
 
-    // 7,181 tokens arrive with the first tool. The 302 ms tail clears the
-    // usual 250 ms cutoff but does not measure generation of the arguments.
+    // The tool appears with the first visible chunk. Keep both the native
+    // 302 ms stream and the full 22.802 s request, whatever caused the gap.
     const start = T0 + 6_000;
     const visible = start + 22_500;
     const planner = s.addStep(15, 3, stepMetaBlob({
@@ -707,21 +709,22 @@ test("agy 同一条用户消息跨 Orchestrator 和 Worker，集中返回的工�
     assert.equal(worker.speed?.toolMs, 5_000);
     assert.equal(worker.speed?.ttftMs, 24_500);
     assert.equal(worker.speed?.decodeMs, 4_302);
-    assert.equal(worker.speed?.latest?.tokensPerSecond, 7_181 / 22.802);
-    assert.equal(worker.speed?.latest?.rateIncludesWait, true);
+    assert.equal(worker.speed?.latest?.tokensPerSecond, 7_181 / 0.302);
+    assert.equal(worker.speed?.latest?.requestTokensPerSecond, 7_181 / 22.802);
     assert.equal(worker.last?.tokensPerSecond, worker.speed?.latest?.tokensPerSecond);
-    assert.equal(worker.last?.rateIncludesWait, true);
-    assert.equal(worker.turnSpeed?.tokensPerSecond, 7_581 / 28.802);
-    assert.equal(worker.turnSpeed?.rateIncludesWait, true);
-    assert.equal(worker.speed?.tokensPerSecond, 7_581 / 28.802);
-    assert.equal(worker.speed?.rateIncludesWait, true);
-    assert.match(pillLabel(worker), /^1 轮 2 步 · 263 t\/s（含等待）/);
+    assert.equal(worker.last?.requestTokensPerSecond, worker.speed?.latest?.requestTokensPerSecond);
+    assert.equal(worker.turnSpeed?.tokensPerSecond, 7_581 / 4.302);
+    assert.equal(worker.turnSpeed?.requestTokensPerSecond, 7_581 / 28.802);
+    assert.equal(worker.speed?.tokensPerSecond, 7_581 / 4.302);
+    assert.equal(worker.speed?.requestTokensPerSecond, 7_581 / 28.802);
+    assert.match(pillLabel(worker), /^1 轮 2 步 · 流式 1\.8k · 含等待 263 t\/s/);
 
     // Handing control back creates a third execution, still in turn one.
     addStream("resume");
     const resumed = await read();
     assert.equal(resumed.speed?.turns, 1);
-    assert.equal(resumed.turnSpeed?.tokensPerSecond, 7_981 / 34.802);
+    assert.equal(resumed.turnSpeed?.tokensPerSecond, 7_981 / 8.302);
+    assert.equal(resumed.turnSpeed?.requestTokensPerSecond, 7_981 / 34.802);
     assert.equal(resumed.speed?.latest?.tokensPerSecond, 100);
     assert.equal(resumed.last?.rateIncludesWait, undefined);
 
@@ -733,9 +736,9 @@ test("agy 同一条用户消息跨 Orchestrator 和 Worker，集中返回的工�
     assert.equal(next.last?.turn, 2);
     assert.equal(next.turnSpeed?.tokensPerSecond, 100);
     assert.equal(next.turnSpeed?.rateIncludesWait, undefined);
-    assert.equal(next.speed?.tokensPerSecond, 8_381 / 40.802);
-    assert.equal(next.speed?.rateIncludesWait, true);
-    assert.match(pillLabel(next), /^2 轮 4 步 · 100 t\/s ·/);
+    assert.equal(next.speed?.tokensPerSecond, 8_381 / 12.302);
+    assert.equal(next.speed?.requestTokensPerSecond, 8_381 / 40.802);
+    assert.match(pillLabel(next), /^2 轮 4 步 · 流式 100 · 含等待 66\.7 t\/s ·/);
   } finally {
     s.cleanup();
   }
@@ -744,7 +747,7 @@ test("agy 同一条用户消息跨 Orchestrator 和 Worker，集中返回的工�
 test("agy 子代理按父会话 ID 关联，缺失的子库不能误读最近活跃的会话", async () => {
   const s = newAgySession();
   try {
-    s.addTurn(1, [genBlob({ input: 120, output: 60, cached: 200 })]);
+    s.addTurn(1, [genBlob({ input: 120, output: 60, cached: 200, ttftMs: 500, decodeMs: 500 })]);
     // Make this real conversation eligible for the legacy unclaimed DB fallback.
     rmSync(join(s.home, ".agy-acp-state", "sessions.json"));
     const db = new DatabaseSync(join(s.home, ".gemini/antigravity-cli/conversation_summaries.db"));
@@ -764,7 +767,7 @@ test("agy 子代理按父会话 ID 关联，缺失的子库不能误读最近活
     assert.equal(entries.length, 2);
     assert.equal(entries[0].usage, null);
     assert.equal(entries[1].usage?.totals?.output, 60);
-    assert.match(pillLabel(entries[1].usage!), /1 轮 1 步 .*380 tok/);
+    assert.match(pillLabel(entries[1].usage!), /1 轮 1 步 · 流式 120 · 含等待 60\.0 t\/s · 380 tok/);
   } finally {
     s.cleanup();
   }

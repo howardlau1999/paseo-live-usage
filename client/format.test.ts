@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { LiveUsageSupported } from "../shared/rpc.ts";
-import { fmtHit, pillLabel, tokenUsageLabel } from "./format.ts";
+import { fmtHit, fmtRate, pillLabel, tokenUsageLabel } from "./format.ts";
 
 /** Minimal supported payload; every field the label reads is set per test. */
 function payload(patch: Record<string, unknown>): LiveUsageSupported {
@@ -195,6 +195,19 @@ test("最近一次采样的解码窗口太短时，退到会话解码速度而�
     }),
   );
   assert.equal(label, "3 轮 12 步 · 200 t/s · 90k tok · 命中 96%");
+});
+
+test("agy 两种速度取自同一范围，缺失的流式速度不会用其他轮次补齐", () => {
+  const data = payload({
+    source: "agy-db",
+    provider: "antigravity",
+    turnSpeed: { tokensPerSecond: null, requestTokensPerSecond: 100 },
+    speed: { tokensPerSecond: 200, requestTokensPerSecond: 90 },
+  });
+  assert.equal(pillLabel(data), "含等待 100 t/s");
+  assert.equal(fmtRate(data.speed), "流式 200 t/s · 含等待 90.0 t/s");
+  assert.equal(fmtRate({ tokensPerSecond: 100, requestTokensPerSecond: null }), "流式 100 t/s");
+  assert.equal(fmtRate({ tokensPerSecond: null, requestTokensPerSecond: null }), null);
 });
 
 test("命中率不把 99.8 抖成 100", () => {

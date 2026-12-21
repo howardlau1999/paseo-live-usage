@@ -42,7 +42,9 @@ export type UsageSource =
 
 export interface RateMetrics {
   tokensPerSecond: number | null;
-  /** Request throughput including the wait for the first token. */
+  /** A second rate over full model requests, when reported alongside streaming TPS. */
+  requestTokensPerSecond?: number | null;
+  /** The primary rate itself includes the wait for the first token. */
   rateIncludesWait?: boolean;
 }
 
@@ -1965,7 +1967,7 @@ function agyContextWindow(gen: { contextWindowSize?: number; modelSlug?: string 
   return null;
 }
 
-function agySnapshot(agentId: string, sessionId: string, home: string, now: number): UsageSnapshot | null {
+function agySnapshot(sessionId: string, home: string, now: number): UsageSnapshot | null {
   const raw = readAgyUsage(sessionId, home, now);
   if (!raw?.last) return null;
   const gen = raw.last;
@@ -1974,7 +1976,6 @@ function agySnapshot(agentId: string, sessionId: string, home: string, now: numb
   const cacheWrite = gen.cacheWriteTokens;
   const output = gen.outputTokens;
   const window = agyContextWindow(gen);
-  const rate = [raw.lastRate, raw.turnSpeed, raw.speed].find((r) => r?.tokensPerSecond != null);
   return {
     source: "agy-db",
     sourceAgeMs: raw.sourceAgeMs,
@@ -1988,8 +1989,7 @@ function agySnapshot(agentId: string, sessionId: string, home: string, now: numb
       cacheRead,
       cacheWrite,
       stepMs: raw.lastStepMs,
-      tokensPerSecond: rate?.tokensPerSecond ?? liveSpeed(agentId, raw.output, now),
-      rateIncludesWait: rate?.rateIncludesWait,
+      ...raw.lastRate,
       hitPct: hitRate(input, cacheRead, cacheWrite),
       endedAt: raw.lastEndedAt ?? raw.endedAt,
     },
@@ -2428,7 +2428,7 @@ export function collectUsage(agentId: string, input: CollectInput): UsageSnapsho
     // `antigravity` (native `agy acp`) and legacy `antigravity-cli` (`agy-acp`)
     // store per-conversation SQLite DBs under ~/.gemini/antigravity-cli/conversations/
     if (input.provider === "antigravity" || input.provider === "antigravity-cli") {
-      const snapshot = agySnapshot(agentId, sessionId, home, now);
+      const snapshot = agySnapshot(sessionId, home, now);
       if (snapshot) return withContextFallback(snapshot, input);
     }
     // Factory's droid CLI — the builtin provider is `factory-droid` (and the

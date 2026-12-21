@@ -389,7 +389,7 @@ test("agy 接入真实 TTFT、解码速度、思考时长（thinking_duration �
   }
 });
 
-test("解码窗口 < 250ms 的缓冲工具调用不虚抬会话/本轮解码速率，但仍计入等待首字与总 token", () => {
+test("流式不足 250ms 时只参与含等待速度，两个口径分别累加有效样本", () => {
   const f = newAgySession();
   try {
     f.addStep(14, 3);
@@ -433,15 +433,20 @@ test("解码窗口 < 250ms 的缓冲工具调用不虚抬会话/本轮解码速�
     // 最近一次调用的 decodeMs < 250ms，单次速率为 null，但首字仍为 10000ms
     assert.equal(s.speed?.latest?.ttftMs, 10000);
     assert.equal(s.speed?.latest?.tokensPerSecond, null);
+    assert.equal(s.speed?.latest?.requestTokensPerSecond, 2000 / 10.06);
+    assert.equal(s.last?.tokensPerSecond, null);
+    assert.equal(s.last?.requestTokensPerSecond, 2000 / 10.06);
     // 本轮/会话速率只按流式窗口 >= 250ms 的调用（400 tok / 4s = 100 t/s）计算，不被 2000 tok / 60ms 虚抬
     assert.equal(s.turnSpeed?.tokensPerSecond, 100);
     assert.equal(s.speed?.tokensPerSecond, 100);
+    assert.equal(s.turnSpeed?.requestTokensPerSecond, 2400 / 16.06);
+    assert.equal(s.speed?.requestTokensPerSecond, 2400 / 16.06);
   } finally {
     f.cleanup();
   }
 });
 
-test("agy 工具还在执行时就能识别集中返回，短接收窗口和没有计时的调用不会扭曲吞吐率", () => {
+test("agy 工具执行中可用步骤时间戳计算含等待速度，排除无计时调用", () => {
   const f = newAgySession();
   try {
     const read = () => collectUsage("a-running-tool", {
@@ -466,10 +471,42 @@ test("agy 工具还在执行时就能识别集中返回，短接收窗口和没�
       assert.equal(s?.speed?.samples, 1);
       assert.equal(s?.speed?.toolMs, 0);
       assert.equal(s?.speed?.latest?.decodeMs, 240);
-      assert.equal(s?.speed?.latest?.tokensPerSecond, 200);
-      assert.equal(s?.speed?.tokensPerSecond, 200);
-      assert.equal(s?.turnSpeed?.rateIncludesWait, true);
+      assert.equal(s?.speed?.latest?.tokensPerSecond, null);
+      assert.equal(s?.speed?.latest?.requestTokensPerSecond, 200);
+      assert.equal(s?.speed?.tokensPerSecond, null);
+      assert.equal(s?.speed?.requestTokensPerSecond, 200);
+      assert.equal(s?.turnSpeed?.requestTokensPerSecond, 200);
     }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("agy 两种速度各自以 250ms 为下限，零等待有效，不从上一轮借用速度", () => {
+  const f = newAgySession();
+  try {
+    const read = () => collectUsage("a-threshold", {
+      provider: "antigravity", sessionId: f.conversationId, lastUsage: null, home: f.home,
+    });
+    f.addStep(14, 3);
+    const add = (ttftMs: number, decodeMs: number) => {
+      const idx = f.addStep(15, 3);
+      f.addGen(genBlob({ output: 50, ttftMs, decodeMs, stepIndices: [idx] }));
+    };
+    add(0, 250);
+    const first = read();
+    assert.equal(first?.turnSpeed?.tokensPerSecond, 200);
+    assert.equal(first?.turnSpeed?.requestTokensPerSecond, 200);
+
+    f.addStep(14, 3);
+    add(1, 249);
+    add(0, 249);
+    const next = read();
+    assert.equal(next?.turnSpeed?.tokensPerSecond, null);
+    assert.equal(next?.turnSpeed?.requestTokensPerSecond, 200);
+    assert.equal(next?.last?.tokensPerSecond, null);
+    assert.equal(next?.last?.requestTokensPerSecond, null);
+    assert.equal(next?.totals?.output, 150);
   } finally {
     f.cleanup();
   }

@@ -3,7 +3,9 @@ import { z } from "zod";
 
 const RateFields = {
   tokensPerSecond: z.number().nullable(),
-  /** Request throughput includes the wait for the first token. */
+  /** Separate model throughput including TTFT. Null if no request was long enough. */
+  requestTokensPerSecond: z.number().nullable().optional(),
+  /** The primary rate itself includes the wait for the first token. */
   rateIncludesWait: z.boolean().optional(),
 };
 
